@@ -69,6 +69,15 @@ Facts checked on this PC on 2026-12-24:
   Without the type Blood rejects it with `expected ':', found '='`.
 - `pub fn main` that prints is declared
   `needs { std.sys.Stdio } fails { std.sys.IoError }`.
+- A package that uses a C-backed service (`pty.PtySys`) needs its own FFI
+  grant in `package.blood`: `ffi: .Some { value: Ffi {} }` after the `deps:`
+  line (added in `1e99817`).
+- Parameter mutability comes before the name: `mut s: Session`, never
+  `s: mut Session`.
+- `Session` is linear. `spawn` takes `move spec`, and `close_hup` and
+  `close_kill` take `move s`, so closing consumes the session. A registry
+  cannot hand a session out by value; it forwards calls by id and `remove`
+  is the only way to take one out (then close it).
 - The first-party Blood package `pty` compiles one C source file, so Blood
   requires an explicit approval: `blood pkg add pty --allow-ffi`. The plan
   depends on PTYs, so this dependency is accepted. It is the only FFI
@@ -352,26 +361,45 @@ One worker per card, in this order:
   ```blood
   pub struct Registry { /* sessions keyed by id */ }
   pub struct Info { pub id: str, pub pid: u64, pub program: str, pub cwd: str, pub rows: u16, pub cols: u16, pub alive: bool }
+  pub enum Error { UnknownSession { id: str } }
   pub fn new() -> Registry
-  pub fn insert(r: mut Registry, s: session.Session) -> str   // "s1", "s2", ... never reused in one daemon run
-  pub fn get(r: mut Registry, id: str) -> Option<session.Session>
-  pub fn list(r: mut Registry) -> Vec<Info>
-  pub fn remove(r: mut Registry, id: str) -> Option<session.Session>
+  pub fn insert(r: mut Registry, move s: session.Session) -> str   // "s1", "s2", ... never reused in one daemon run
+  pub fn has(r: mut Registry, id: str) -> bool
   pub fn len(r: Registry) -> u64
+  pub fn list(r: mut Registry) -> Vec<Info>
+  pub fn remove(r: mut Registry, id: str) -> Option<session.Session>   // the only way out
+  pub fn write(r: mut Registry, id: str, bytes: [u8]) -> u64 fails { Error }
+  pub fn read(r: mut Registry, id: str, timeout_ms: u32) -> u64 fails { Error }
+  pub fn resize(r: mut Registry, id: str, rows: u16, cols: u16) fails { Error }
+  pub fn signal(r: mut Registry, id: str, sig: pty.Signal) fails { Error }
+  pub fn alive(r: mut Registry, id: str) -> Option<bool>
+  pub fn exit_status(r: mut Registry, id: str) -> Option<pty.ExitStatus>
+  pub fn last_seq(r: mut Registry, id: str) -> Option<u64>
+  pub fn replay(r: mut Registry, id: str, since: u64) -> Option<Vec<session.Chunk>>
   ```
 
-  `list` reports `alive = false` once the PTY has exited. A session stays
-  listed after it exits until `remove`.
-- **RED then GREEN**: RED: `scripts/check registry.blood 5` fails because
-  `registry.blood` does not exist. GREEN: `PASS registry.blood 5 tests`.
+  A linear `session.Session` cannot leave the map by value, so every call on
+  a live session takes the id and forwards through the map's borrow or view
+  access. If Blood's map API cannot give the needed access, restructure
+  `Registry` as a `Map<str, session.Session>` plus a `Vec<str>` of ids and
+  use `mut` views; keep these names and signatures. `remove` is the only
+  exit, and the caller closes the session afterwards. `list` reports
+  `alive = false` once the PTY has exited; an exited session stays listed
+  until `remove`.
+- **RED then GREEN**: RED: `scripts/check registry.blood 6` fails because
+  `registry.blood` does not exist. GREEN: `PASS registry.blood 6 tests`.
   1. Two inserts return `s1` then `s2`.
-  2. `get "s9"` returns none.
+  2. `has "s9"` is false.
   3. A session running `sh -c "exit 0"` is listed with `alive = false` after
      it exits.
   4. `/bin/sh` and `/bin/bash` run side by side; `list` shows both programs.
-  5. `remove "s1"` returns that session and it is gone from `list`.
-- **Done-check**: `scripts/check registry.blood 5`. Expected
-  `PASS registry.blood 5 tests`, exit 0.
+  5. `remove "s1"` returns that session, `has "s1"` is false, and `list`
+     no longer shows it.
+  6. `write "s1" "echo REG\r"` then `read "s1" 2000` reaches the shell and
+     the history contains `REG`.
+  7. `write` to an unknown id fails with `UnknownSession`.
+- **Done-check**: `scripts/check registry.blood 6`. Expected
+  `PASS registry.blood 6 tests`, exit 0.
 - **Commit**: `feat(registry): keep sessions alive across client connections`
 
 ### Card `wire-protocol`
@@ -484,8 +512,9 @@ One worker per card, in this order:
   6. `session.input` is applied once per `client` and `seq`: keep the last
      applied `seq` for each `(session, client)` pair. A `seq` at or below it
      is answered with the stored `applied` value and not written.
-  7. `session.close` with `kill = false` calls `close_hup`; `kill = true`
-     calls `close_kill`.
+  7. `session.close` removes the session from the registry first, then calls
+     `close_hup` when `kill = false` or `close_kill` when `kill = true`.
+     Closing consumes the session, so nothing may hold it afterwards.
   8. An unknown session answers `unknown_session`.
   9. `server.shutdown` answers ok, hangs up every session, stops the
      listener, and returns 0.
@@ -857,3 +886,17 @@ access fails, stop BSSH and use the existing SSH or Mosh connection.
   retransmitted input without a protocol change.
 - The repository is public by the user's choice. `.gitignore` excludes
   `.blood/`, `build/`, logs, `.worktrees/` and `.lavish/`.
+
+2026-12-24, ownership after a duplicate run:
+
+- A separate `bring-continuation` orchestrator (running from
+  `/home/kevin/coding/bring`, started 22:05) launched its own eco workers on
+  this plan and committed `1e99817`, `b0f2873`, `7dce426` and `b853334`.
+  This session verified those commits and keeps them. The user then gave
+  ownership of bssh to this session, so a duplicate bssh child run is
+  interrupted before a card starts, and its untracked files are kept as
+  stale drafts. The bring orchestrator itself is not touched: it has other
+  work.
+- Card `session-registry` was rewritten before its first run: a linear
+  `session.Session` cannot leave the registry by value, so the registry
+  forwards every call by id and `remove` is the only exit.
