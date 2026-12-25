@@ -992,6 +992,24 @@ Phase 2 decisions:
   - `Disconnect` closes the client permanently; phase 5 adds reconnect.
   - Edge-to-edge and IME behaviour on API 36 is unverified.
 
+  Orchestrator emulator proof, 2026-12-25 (headless, `Xvfb` not needed):
+
+  - Started `build/bsshd` on `127.0.0.1:2718` with a demo config, booted
+    AVD `Medium_Phone_API_36.1` with `-no-window -no-audio -no-boot-anim
+    -no-snapshot -gpu swiftshader_indirect`, installed the debug APK,
+    `adb reverse tcp:2718 tcp:2718`, launched `MainActivity`, waited six
+    seconds, and captured the screen with `adb exec-out screencap -p`.
+  - The screenshot shows the header `BSSH` with `session s2 pid=911497`,
+    the DISCONNECT button, and the real Fish prompt `[I]
+    kevin@ubuntu-h7 /tmp>` inside the vendored terminal view, with the
+    AOSP keyboard open below. The daemon log records
+    `bsshd session s2 started pid=911497`, so the app created and attached
+    its own session over `adb reverse`.
+  - The image is kept in `/tmp/opencode/bssh-emulator.png` and is not
+    committed: it contains the host name, and the keyboard is AOSP, not
+    Gboard. Card `readme-android` captures a clean image with a neutral
+    prompt and the IME dismissed.
+
 ### Card `daemon-client`
 
 - **Goal**: Kotlin code encodes and decodes every frame of the wire protocol
@@ -1259,14 +1277,28 @@ emulator module and ran its 145 JVM tests green with no device.
 - **Files**: edit `README.md`; create `assets/bssh-android-terminal.png`.
   Forbidden: every other file.
 - **Contract**: capture with the cached emulator, headless, so the desktop
-  stays untouched: start `emulator -avd Medium_Phone_API_36.1 -no-window
-  -gpu swiftshader_indirect`, `adb wait-for-device`; install the APK,
-  `adb reverse tcp:2718 tcp:2718`, run a real daemon with a demo session,
-  launch the app, wait for output, and `adb exec-out screencap -p >
-  assets/bssh-android-terminal.png`. Add a `## The Android Client` section
-  after `## The PC Client`, tick Android in the status table, document the
-  adb reverse test loop and the Gboard checklist link. Keep every reference
-  relative.
+  stays untouched. Use this recipe, proven by the orchestrator on
+  2026-12-25:
+  1. Write a daemon config with `default_shell = ["/usr/bin/bash"]`,
+     `startup_cwd = "/tmp/bssh-demo"`, `term = "xterm-256color"` and
+     `[env] PS1 = "bssh-demo$ "`, so no user or host name appears in the
+     prompt. Run `build/bsshd --listen 127.0.0.1:2718` with it.
+  2. `emulator -avd Medium_Phone_API_36.1 -no-window -no-audio
+     -no-boot-anim -no-snapshot -gpu swiftshader_indirect`;
+     `adb wait-for-device`; poll `sys.boot_completed` until `1`.
+  3. `adb install -r android/app/build/outputs/apk/debug/app-debug.apk`;
+     `adb reverse tcp:2718 tcp:2718`; `adb shell am start -n
+     com.kevinmok.bssh/.MainActivity`; sleep about six seconds.
+  4. `build/bssh list` to find the session the app created, then
+     `build/bssh send <id> 'printf "BSSH: real daemon, real PTY\n";
+     ls /tmp/bssh-demo' --newline`, and wait for the output to arrive.
+  5. `adb shell input keyevent 111` to dismiss the IME, then
+     `adb exec-out screencap -p > assets/bssh-android-terminal.png`.
+  6. View the PNG before committing it. Reject it if any host name, user
+     name, token or private path shows.
+  Add a `## The Android Client` section after `## The PC Client`, tick
+  Android in the status table, document the `adb reverse` test loop and link
+  `docs/gboard-check.md`. Keep every reference relative.
 - **RED then GREEN**: RED: `grep -c 'bssh-android-terminal' README.md`
   prints `0`. GREEN: it prints at least `1` and the file resolves.
 - **Done-check**:
