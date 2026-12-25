@@ -8,6 +8,28 @@ priv fn rejected(line: str) -> bool {
     }
 }
 
+test "auth_of reads id and token from a request line" {
+    let line = "{\"id\":7,\"type\":\"session.list\",\"token\":\"ab\"}"
+    match auth_of(line) {
+        Auth { id: .Some(id), token: .Some(token) } => {
+            assert id == 7
+            assert token == "ab"
+        },
+        _ => assert false,
+    }
+    match move decode_request(line) {
+        .Err(_) => assert false,
+        .Ok(Request.SessionList { id }) => assert id == 7,
+        .Ok(_) => assert false,
+    }
+}
+
+test "auth_of of junk gives no id and no token" {
+    let auth = auth_of("junk")
+    assert auth.id.is_none()
+    assert auth.token.is_none()
+}
+
 test "the nine requests decode with their values" {
     match move decode_request("{\"id\":1,\"type\":\"session.new\",\"program\":\"/usr/bin/fish\",\"args\":[\"-l\"],\"cwd\":\"/tmp\",\"env\":{\"BSSH_T\":\"x\"},\"rows\":24,\"cols\":100}") {
         .Err(_) => assert false,

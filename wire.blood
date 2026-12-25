@@ -17,6 +17,15 @@ pub enum Request {
     ServerShutdown { id: u64 }
 }
 
+/// The two fields read before authorization.
+@derive(std.Json)
+pub struct Auth { pub id: Option<u64>, pub token: Option<str> }
+
+/// Read the envelope of one request line.
+pub fn auth_of(line: str) -> Auth {
+    try { std.json.decode<Auth>(line)? } catch { std.json.Bad { .. } => Auth { id: .None, token: .None } }
+}
+
 /// One daemon-to-client event, encoded as exactly one JSON line.
 pub enum Event {
     Replay { session: str, from_seq: u64, dropped: u64 }
