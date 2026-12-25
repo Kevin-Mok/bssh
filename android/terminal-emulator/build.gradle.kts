@@ -10,3 +10,8 @@ android {
     }
     testOptions { unitTests.isReturnDefaultValues = true }
 }
+
+dependencies {
+    // Card `termux-view-vendor` adds the first JVM test to this module.
+    testImplementation("junit:junit:4.13.2")
+}
