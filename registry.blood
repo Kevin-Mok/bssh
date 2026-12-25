@@ -78,7 +78,7 @@ pub fn list(mut r: Registry) -> Vec<Info> needs { pty.PtySys, std.os.Libc } {
     for i in 0..r.slots.len() {
         let slot = take_slot(mut r, i)
         let .Some(s) = slot else { continue }
-        let alive_now = bssh.session.status(mut s).is_some()
+        let alive_now = bssh.session.status(mut s).is_none()
         let sp = bssh.session.spec(s)
         let dims = bssh.session.size(s)
         let info = Info {
@@ -169,7 +169,7 @@ pub fn alive(mut r: Registry, id: str) -> Option<bool> needs { pty.PtySys, std.o
     let .Some(i) = slot_index(r, id) else { return .None }
     let slot = take_slot(mut r, i)
     let .Some(s) = slot else { return .None }
-    let running = bssh.session.status(mut s).is_some()
+    let running = bssh.session.status(mut s).is_none()
     put_slot(mut r, i, move s)
     .Some(running)
 }

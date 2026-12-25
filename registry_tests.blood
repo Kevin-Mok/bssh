@@ -75,12 +75,17 @@ test "has of an unknown id is false" {
     }
 }
 
-test "a finished session stays listed as not alive" {
+test "a live session is listed alive until its child exits" {
     provide { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
         let r = new()
         errdefer close_all(move r)
-        let s = bssh.session.spawn(spec_of("/bin/sh", ["-c", "exit 0"]))?
+        let s = bssh.session.spawn(spec_of("/bin/sh", ["-i"]))?
         let id = insert(mut r, move s)
+        let running = list(mut r)
+        assert running.len() == 1u64
+        assert running[0u64].id == id
+        assert running[0u64].alive
+        let _ = write(mut r, id, b"exit\r")?
         assert wait_dead(mut r, id, 4000u32)
         let infos = list(mut r)
         assert infos.len() == 1u64
@@ -146,6 +151,21 @@ test "write and read reach the shell through the registry" {
         let text = wait_for(mut r, id, "REG", 5000u32)?
         assert text.contains("REG")
         assert last_seq(mut r, id).is_some()
+        close_if(remove(mut r, id))
+        close_all(move r)
+    }
+}
+
+test "alive reports running then exited" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let r = new()
+        errdefer close_all(move r)
+        let s = bssh.session.spawn(spec_of("/bin/sh", ["-i"]))?
+        let id = insert(mut r, move s)
+        assert alive(mut r, id) == .Some(true)
+        let _ = write(mut r, id, b"exit\r")?
+        assert wait_dead(mut r, id, 4000u32)
+        assert alive(mut r, id) == .Some(false)
         close_if(remove(mut r, id))
         close_all(move r)
     }
