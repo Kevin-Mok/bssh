@@ -1,0 +1,709 @@
+namespace bssh.daemon
+
+/// Command line and runtime values for one daemon run.
+pub struct Options { pub config_path: str, pub listen: str }
+
+/// The listener's poll token. A client's token is its descriptor plus one, and a descriptor is
+/// below `2^31`, so the two never collide.
+priv const LISTENER: u64 = 9223372036854775808
+
+/// One client connection: unread bytes, unsent lines, and the session it watches.
+priv struct Conn {
+    priv inbox: std.bytes.Bytes
+    priv outbox: std.bytes.Bytes
+    priv attached: Option<str>
+    priv since: u64
+}
+
+/// The last `session.input` applied for one `(session, client)` pair.
+@derive(Copy)
+priv struct Applied { priv seq: u64, priv value: u64 }
+
+/// The whole daemon state: sessions, connections and the readiness queue.
+priv struct Daemon {
+    priv config_path: str
+    priv registry: bssh.registry.Registry
+    priv conns: Map<i32, Conn>
+    priv applied: Map<str, Applied>
+    priv dead: Map<str, bool>
+    priv poll: std.sys.Poller
+    priv listener: i32
+    priv stop: bool
+}
+
+/// What one socket read did: moved bytes, had nothing to move now, saw the peer's clean end, or
+/// failed for good.
+@derive(Copy)
+priv enum Step { Moved { n: u64 }, Blocked, Ended, Failed }
+
+/// `err` as a `Step`: a signal or an empty socket moved nothing, any other code is the socket's.
+priv fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => Step.Blocked,
+        std.sys.IoKind.Other(code) => if code == std.os.EINTR { Step.Blocked } else { Step.Failed },
+        _ => Step.Failed,
+    }
+}
+
+/// One non-blocking read from raw `fd` onto the end of `into`.
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let socket = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(socket, mut into, 65536u64)?
+        if n == 0u64 { Step.Ended } else { Step.Moved { n: n } }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move socket)
+    got
+}
+
+/// Append one encoded line to a connection's outbox.
+priv fn push_line(mut c: Conn, line: str) {
+    c.outbox.push_str(line)
+    c.outbox.push_byte('\n')
+}
+
+/// Append an error response line.
+priv fn push_error(mut c: Conn, id: u64, code: str, message: str) {
+    push_line(mut c, bssh.wire.encode_error(id, code, message))
+}
+
+/// The text of an error a config load or resolve raised.
+priv fn config_message(move e: bssh.config.Error) -> str {
+    let out = "config: "
+    match move e {
+        bssh.config.Error.Parse { line, message } => {
+            out.push("line ")
+            std.text.push_u64(mut out, line)
+            out.push(": ")
+            out.push(message)
+        },
+        bssh.config.Error.Invalid { field, message } => {
+            out.push(field)
+            out.push(": ")
+            out.push(message)
+        },
+    }
+    out
+}
+
+/// The wire signal as the PTY signal of the same name.
+priv fn pty_signal(sig: bssh.wire.Signal) -> pty.Signal {
+    match sig {
+        bssh.wire.Signal.Int => pty.Signal.Interrupt,
+        bssh.wire.Signal.Term => pty.Signal.Terminate,
+        bssh.wire.Signal.Hup => pty.Signal.Hangup,
+        bssh.wire.Signal.Quit => pty.Signal.Quit,
+        bssh.wire.Signal.Kill => pty.Signal.Kill,
+    }
+}
+
+/// The exit event for `id`, with the values the PTY reported.
+priv fn exited_event(id: str, st: pty.ExitStatus) -> bssh.wire.Event {
+    match st {
+        pty.ExitStatus.Exited(code) => bssh.wire.Event.Exited { session: id.clone(), code: .Some(code), signal: .None },
+        pty.ExitStatus.Signaled(sig) => bssh.wire.Event.Exited { session: id.clone(), code: .None, signal: .Some(sig) },
+        pty.ExitStatus.Unknown => bssh.wire.Event.Exited { session: id.clone(), code: .None, signal: .None },
+    }
+}
+
+/// Whether `addr` is the wildcard address BSSH must never bind.
+priv fn is_wildcard(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        std.sys.SocketAddr.V4 { ip, .. } => ip.bits() == 0u32,
+        std.sys.SocketAddr.V6 { .. } => false,
+    }
+}
+
+/// Open the readiness queue, register the listener, and leave every client slot empty.
+priv fn new_state(listener: i32, config_path: str) -> Daemon needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let socket = std.os.from_raw(listener)
+    let blocked: Option<std.sys.IoError> = try {
+        let _ = std.sys.Net.set_nonblocking(socket, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let _ = std.os.into_raw(move socket)
+    match blocked {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    Daemon {
+        config_path: config_path.clone()
+        registry: bssh.registry.new()
+        conns: Map.new()
+        applied: Map.new()
+        dead: Map.new()
+        poll: poll
+        listener: listener
+        stop: false
+    }
+}
+
+/// Close one client's socket and forget it; the queue drops its registration with the descriptor.
+priv fn hang_up(mut d: Daemon, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    let _ = d.conns.remove(fd)
+    std.sys.Poll.deregister(mut d.poll, fd) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+/// Close every connection, hang up every session, close the queue and the listener.
+priv fn finish(move d: Daemon) needs { std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys } {
+    let fds: Vec<i32> = []
+    for fd in d.conns.keys_view() { fds.push(fd) }
+    for fd in fds {
+        let _ = d.conns.remove(fd)
+        std.sys.Poll.deregister(mut d.poll, fd) ?? ()
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+    }
+    let listener = d.listener
+    std.sys.Poll.deregister(mut d.poll, listener) ?? ()
+    bssh.registry.close_all(move d.registry)
+    std.sys.Poll.close(mut d.poll) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(listener))
+}
+
+/// Register or update raw `fd` in the queue for `interest` under its own token.
+priv fn watch(mut d: Daemon, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: fd.to_u64() + 1u64 }
+    try {
+        std.sys.Poll.modify(mut d.poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut d.poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+/// Accept every pending connection, until the backlog is empty.
+priv fn accept_all(mut d: Daemon) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let listener = std.os.from_raw(d.listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move listener)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                let socket = std.os.from_raw(fd)
+                std.sys.Net.set_nonblocking(socket, true) ?? ()
+                let _ = std.os.into_raw(move socket)
+                if !watch(mut d, fd, std.sys.Interest.of(.Readable)) {
+                    std.sys.Net.close_quiet(std.os.from_raw(fd))
+                } else {
+                    d.conns.insert(fd, Conn {
+                        inbox: std.bytes.Bytes.with_capacity(4096)
+                        outbox: std.bytes.Bytes.with_capacity(4096)
+                        attached: .None
+                        since: 0u64
+                    })
+                }
+            },
+        }
+    }
+}
+
+/// Write a connection's outbox until it is empty or the socket is full, keeping what is left.
+/// Returns whether the client is still open.
+priv fn flush(mut d: Daemon, fd: i32, mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at >= c.outbox.len() {
+            break Step.Moved { n: at }
+        }
+        let socket = std.os.from_raw(fd)
+        let put: Step = try {
+            Step.Moved { n: std.sys.Net.send_from(socket, c.outbox, at)? }
+        } catch {
+            err => step_of(err),
+        }
+        let _ = std.os.into_raw(move socket)
+        match put {
+            Step.Moved { n } => {
+                if n == 0u64 { break Step.Moved { n: at } }
+                continue(at + n)
+            },
+            Step.Blocked => break Step.Moved { n: at },
+            _ => break Step.Failed,
+        }
+    }
+    match sent {
+        Step.Moved { n } => {
+            c.outbox.consume(n)
+            let interest = if c.outbox.len() > 0u64 {
+                std.sys.Interest.union(std.sys.Interest.of(.Readable), std.sys.Interest.of(.Writable))
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            watch(mut d, fd, interest)
+        },
+        _ => false,
+    }
+}
+
+/// Flush every connection, keeping anything that would block.
+priv fn flush_all(mut d: Daemon) needs { std.sys.Net, std.sys.Poll } {
+    let fds: Vec<i32> = []
+    for fd in d.conns.keys_view() { fds.push(fd) }
+    for fd in fds {
+        let held = d.conns.remove(fd)
+        let .Some(c) = held else { continue }
+        let conn = c
+        if flush(mut d, fd, mut conn) {
+            d.conns.insert(fd, move conn)
+        } else {
+            std.sys.Poll.deregister(mut d.poll, fd) ?? ()
+            std.sys.Net.close_quiet(std.os.from_raw(fd))
+        }
+    }
+}
+
+/// Send `line` to every connection attached to `id`.
+priv fn broadcast_line(mut d: Daemon, id: str, line: str) {
+    let fds: Vec<i32> = []
+    for fd in d.conns.keys_view() { fds.push(fd) }
+    for fd in fds {
+        let held = d.conns.remove(fd)
+        let .Some(c) = held else { continue }
+        let conn = c
+        let watching = if conn.attached is .Some(name) { name == id } else { false }
+        if watching {
+            push_line(mut conn, line)
+        }
+        d.conns.insert(fd, move conn)
+    }
+}
+
+/// Send every kept chunk newer than each attached connection's `since`.
+priv fn broadcast_output(mut d: Daemon, id: str) needs { std.os.Libc, pty.PtySys } {
+    let fds: Vec<i32> = []
+    for fd in d.conns.keys_view() { fds.push(fd) }
+    for fd in fds {
+        let held = d.conns.remove(fd)
+        let .Some(c) = held else { continue }
+        let conn = c
+        let watching = if conn.attached is .Some(name) { name == id } else { false }
+        if watching {
+            let chunks = bssh.registry.replay(mut d.registry, id, conn.since) ?? []
+            for chunk in chunks {
+                conn.since = chunk.seq
+                let data = std.bytes.Bytes.new()
+                data.push_bytes(chunk.data.view_of())
+                push_line(mut conn, bssh.wire.encode_event(bssh.wire.Event.Output {
+                    session: id.clone()
+                    seq: chunk.seq
+                    data: std.bytes.Bytes.into_vec(move data)
+                }))
+            }
+        }
+        d.conns.insert(fd, move conn)
+    }
+}
+
+/// Read what one shell produced, broadcast it, and announce its exit once.
+priv fn pump(mut d: Daemon, info: bssh.registry.Info) needs { std.sys.Stdio, std.os.Libc, pty.PtySys } {
+    let id = info.id.clone()
+    let rounds: u64 = 0u64
+    let more = true
+    while more && rounds < 8u64 {
+        let got = try {
+            bssh.registry.read(mut d.registry, id, 0u32)?
+        } catch {
+            bssh.registry.Error.UnknownSession { .. } => 0u64,
+            bssh.registry.Error.Io { .. } => 0u64,
+        }
+        more = got > 0u64
+        rounds += 1u64
+    }
+    broadcast_output(mut d, id)
+    if d.dead.contains(id.clone()) {
+        return
+    }
+    let status = bssh.registry.exit_status(mut d.registry, id)
+    let .Some(st) = status else { return }
+    let line = bssh.wire.encode_event(exited_event(id, st))
+    broadcast_line(mut d, id, line)
+    d.dead.insert(id.clone(), true)
+    std.sys.Stdio.eprintln("bsshd session $id exited")
+}
+
+/// Read every session once: new output, then any exit.
+priv fn pump_sessions(mut d: Daemon) needs { std.sys.Stdio, std.os.Libc, pty.PtySys } {
+    let infos = bssh.registry.list(mut d.registry)
+    for info in infos {
+        pump(mut d, info)
+    }
+}
+
+/// Handle one decoded request and write its response line.
+priv fn handle_request(mut d: Daemon, mut c: Conn, move req: bssh.wire.Request) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys } {
+    match move req {
+        bssh.wire.Request.SessionNew { id, program, args, cwd, env, rows, cols } => {
+            let cfg = try {
+                bssh.config.load(d.config_path)?
+            } catch {
+                e => {
+                    push_error(mut c, id, "spawn_failed", config_message(move e))
+                    return
+                },
+            }
+            let spec = try {
+                bssh.config.resolve(cfg, bssh.config.SessionRequest {
+                    program: program
+                    args: args
+                    cwd: cwd
+                    env: env
+                    rows: rows
+                    cols: cols
+                })?
+            } catch {
+                e => {
+                    push_error(mut c, id, "spawn_failed", config_message(move e))
+                    return
+                },
+            }
+            let spawned = try {
+                bssh.session.spawn(move spec)?
+            } catch {
+                bssh.session.Error.Spawn { program, message } => {
+                    let text = "cannot start "
+                    text.push(program)
+                    text.push(": ")
+                    text.push(message)
+                    push_error(mut c, id, "spawn_failed", text)
+                    return
+                },
+                bssh.session.Error.Io { message } => {
+                    push_error(mut c, id, "spawn_failed", message)
+                    return
+                },
+            }
+            let pid = bssh.session.pid(spawned)
+            let sid = bssh.registry.insert(mut d.registry, move spawned)
+            std.sys.Stdio.eprintln("bsshd session $sid started pid=$pid")
+            push_line(mut c, bssh.wire.encode_ok(id, .Some(sid), .Some(pid), .None, .None))
+        },
+        bssh.wire.Request.SessionInput { id, session, client, seq, data } => {
+            let key = ""
+            key.push(session)
+            key.push("|")
+            key.push(client)
+            if d.applied.lookup(key.clone()) is .Some(prior) && seq <= prior.seq {
+                push_line(mut c, bssh.wire.encode_ok(id, .None, .None, .Some(prior.value), .None))
+                return
+            }
+            try {
+                let _ = bssh.registry.write(mut d.registry, session, data.view_of())?
+                d.applied.insert(key, Applied { seq: seq, value: seq })
+                push_line(mut c, bssh.wire.encode_ok(id, .None, .None, .Some(seq), .None))
+            } catch {
+                bssh.registry.Error.UnknownSession { .. } => {
+                    push_error(mut c, id, "unknown_session", "no session ${session}")
+                },
+                bssh.registry.Error.Io { message } => {
+                    push_error(mut c, id, "unsupported", message)
+                },
+            }
+        },
+        bssh.wire.Request.SessionResize { id, session, rows, cols } => {
+            try {
+                bssh.registry.resize(mut d.registry, session, rows, cols)?
+                push_line(mut c, bssh.wire.encode_ok(id, .None, .None, .None, .None))
+            } catch {
+                bssh.registry.Error.UnknownSession { .. } => {
+                    push_error(mut c, id, "unknown_session", "no session ${session}")
+                },
+                bssh.registry.Error.Io { message } => {
+                    push_error(mut c, id, "unsupported", message)
+                },
+            }
+        },
+        bssh.wire.Request.SessionSignal { id, session, signal } => {
+            try {
+                bssh.registry.signal(mut d.registry, session, pty_signal(signal))?
+                push_line(mut c, bssh.wire.encode_ok(id, .None, .None, .None, .None))
+            } catch {
+                bssh.registry.Error.UnknownSession { .. } => {
+                    push_error(mut c, id, "unknown_session", "no session ${session}")
+                },
+                bssh.registry.Error.Io { message } => {
+                    push_error(mut c, id, "unsupported", message)
+                },
+            }
+        },
+        bssh.wire.Request.SessionList { id } => {
+            let listed = bssh.registry.list(mut d.registry)
+            let infos: Vec<bssh.registry.Info> = []
+            for info in listed {
+                let running = bssh.registry.exit_status(mut d.registry, info.id).is_none()
+                infos.push(bssh.registry.Info {
+                    id: info.id.clone()
+                    pid: info.pid
+                    program: info.program.clone()
+                    cwd: info.cwd.clone()
+                    rows: info.rows
+                    cols: info.cols
+                    alive: running
+                })
+            }
+            push_line(mut c, bssh.wire.encode_ok(id, .None, .None, .None, .Some(infos)))
+        },
+        bssh.wire.Request.SessionAttach { id, session, client, since } => {
+            let _ = client
+            if !bssh.registry.has(mut d.registry, session) {
+                push_error(mut c, id, "unknown_session", "no session ${session}")
+                return
+            }
+            let chunks = bssh.registry.replay(mut d.registry, session, since) ?? []
+            push_line(mut c, bssh.wire.encode_ok(id, .None, .None, .None, .None))
+            if chunks.len() > 0u64 && chunks[0u64].seq > since + 1u64 {
+                push_line(mut c, bssh.wire.encode_event(bssh.wire.Event.Replay {
+                    session: session.clone()
+                    from_seq: chunks[0u64].seq
+                    dropped: chunks[0u64].seq - since - 1u64
+                }))
+            }
+            let last = since
+            for chunk in chunks {
+                last = chunk.seq
+                let data = std.bytes.Bytes.new()
+                data.push_bytes(chunk.data.view_of())
+                push_line(mut c, bssh.wire.encode_event(bssh.wire.Event.Output {
+                    session: session.clone()
+                    seq: chunk.seq
+                    data: std.bytes.Bytes.into_vec(move data)
+                }))
+            }
+            c.attached = .Some(session)
+            c.since = last
+        },
+        bssh.wire.Request.SessionDetach { id, session } => {
+            let _ = session
+            c.attached = .None
+            push_line(mut c, bssh.wire.encode_ok(id, .None, .None, .None, .None))
+        },
+        bssh.wire.Request.SessionClose { id, session, kill } => {
+            if !bssh.registry.has(mut d.registry, session) {
+                push_error(mut c, id, "unknown_session", "no session ${session}")
+                return
+            }
+            let held = bssh.registry.remove(mut d.registry, session)
+            let .Some(s) = held else {
+                push_error(mut c, id, "unknown_session", "no session ${session}")
+                return
+            }
+            let status = if kill {
+                bssh.session.close_kill(move s)
+            } else {
+                bssh.session.close_hup(move s)
+            }
+            push_line(mut c, bssh.wire.encode_ok(id, .None, .None, .None, .None))
+            let line = bssh.wire.encode_event(exited_event(session, status))
+            if c.attached is .Some(name) && name == session {
+                push_line(mut c, line)
+            }
+            broadcast_line(mut d, session, line)
+            c.attached = .None
+            d.dead.insert(session.clone(), true)
+            std.sys.Stdio.eprintln("bsshd session ${session} exited")
+        },
+        bssh.wire.Request.ServerShutdown { id } => {
+            push_line(mut c, bssh.wire.encode_ok(id, .None, .None, .None, .None))
+            d.stop = true
+        },
+    }
+}
+
+/// Apply every whole line in a connection's inbox, keeping the partial line.
+priv fn drain_lines(mut d: Daemon, mut c: Conn) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, pty.PtySys } {
+    let n = c.inbox.len()
+    let rest = loop (at: u64 = 0) {
+        let nl = std.bytes.find_byte(c.inbox, at, n, '\n')
+        if nl == n {
+            break at
+        }
+        let span = std.bytes.Span { off: at.to_u32(), len: (nl - at).to_u32() }
+        let line = try {
+            std.bytes.to_str(c.inbox.view_span(span))?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bsshd: dropping a request line that is not UTF-8")
+                ""
+            },
+        }
+        match bssh.wire.decode_request(line) {
+            .Ok(req) => handle_request(mut d, mut c, move req),
+            .Err(code) => push_error(mut c, 0u64, code, "invalid request"),
+        }
+        continue(nl + 1)
+    }
+    c.inbox.consume(rest)
+}
+
+/// Read one batch from a client and apply it, then flush. Returns whether the client is open.
+priv fn read_conn(mut d: Daemon, fd: i32, mut c: Conn) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys } {
+    match read_some(fd, mut c.inbox) {
+        Step.Moved { n } => {
+            let _ = n
+            drain_lines(mut d, mut c)
+            flush(mut d, fd, mut c)
+        },
+        Step.Blocked => true,
+        Step.Ended => false,
+        Step.Failed => false,
+    }
+}
+
+/// Handle one ready client: read or notice its end, then flush and re-register.
+priv fn on_client(mut d: Daemon, fd: i32, readable: bool, dead: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys } {
+    if dead {
+        hang_up(mut d, fd)
+        return
+    }
+    let held = d.conns.remove(fd)
+    let .Some(c) = held else { return }
+    let conn = c
+    let open = if readable {
+        read_conn(mut d, fd, mut conn)
+    } else {
+        true
+    }
+    let still_open = if open {
+        flush(mut d, fd, mut conn)
+    } else {
+        false
+    }
+    if still_open {
+        d.conns.insert(fd, move conn)
+    } else {
+        std.sys.Poll.deregister(mut d.poll, fd) ?? ()
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+    }
+}
+
+/// One round of readiness handling, session pumping and flushing.
+/// Returns whether a shutdown was requested.
+priv fn step(mut d: Daemon, timeout_ms: u32) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys } fails { std.sys.IoError } {
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let _ = std.sys.Poll.wait(mut d.poll, mut ready, .Some(timeout_ms.to_u64() * 1_000_000u64))?
+    for i in 0..ready.len() {
+        let ev = ready[i]
+        if ev.token.raw == LISTENER {
+            accept_all(mut d)
+        } else {
+            let fd = (ev.token.raw - 1u64).to_i32()
+            on_client(mut d, fd, ev.readable, ev.hangup || ev.error)
+        }
+    }
+    pump_sessions(mut d)
+    flush_all(mut d)
+    d.stop
+}
+
+/// Serve on an existing loopback listener until shutdown, a signal, or a runtime error.
+pub fn serve_on(listener_fd: i32, config_path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Signals, pty.PtySys } {
+    let d = try {
+        new_state(listener_fd, config_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bsshd: cannot open the readiness queue")
+            std.sys.Net.close_quiet(std.os.from_raw(listener_fd))
+            return 1u8
+        },
+    }
+    let watcher: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move watcher {
+        .None => {
+            std.sys.Stdio.eprintln("bsshd: cannot watch signals")
+            finish(move d)
+            1u8
+        },
+        .Some(w) => {
+            let stopping = false
+            let broken = false
+            while !stopping && !broken {
+                let sig: Option<std.sys.Signal> = std.sys.Signals.try_recv(w) ?? .None
+                if sig is .Some(_) {
+                    stopping = true
+                } else {
+                    let tick: Option<bool> = try {
+                        .Some(step(mut d, 20u32)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    match tick {
+                        .Some(stopped) => stopping = stopped,
+                        .None => broken = true,
+                    }
+                }
+            }
+            std.sys.Signals.close(move w) ?? ()
+            std.sys.Stdio.eprintln("bsshd shutdown")
+            finish(move d)
+            if broken { 1u8 } else { 0u8 }
+        },
+    }
+}
+
+/// The listen address for this run: the flag when given, else the config file's value.
+priv fn listen_of(config_path: str, listen: str) -> str needs { std.sys.Fs } fails { bssh.config.Error } {
+    if !listen.is_empty() {
+        return listen.clone()
+    }
+    let cfg = bssh.config.load(config_path)?
+    cfg.listen.clone()
+}
+
+/// Parse the command line target, bind loopback only, and serve until it stops.
+pub fn run(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Signals, pty.PtySys } {
+    let listen = try {
+        listen_of(opts.config_path, opts.listen)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bsshd: ${config_message(move e)}")
+            return 1u8
+        },
+    }
+    let addr = try {
+        std.sys.SocketAddr.parse(listen)?
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bsshd: listen must be ADDR:PORT")
+            return 1u8
+        },
+    }
+    if is_wildcard(addr) {
+        std.sys.Stdio.eprintln("bsshd: refusing to bind the wildcard address")
+        return 1u8
+    }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bsshd: cannot listen on $listen")
+            return 1u8
+        },
+    }
+    let socket = std.os.from_raw(std.os.into_raw(move listener))
+    std.sys.Net.set_nonblocking(socket, true) ?? ()
+    std.sys.Stdio.eprintln("bsshd listening on ${addr.text()}")
+    let fd = std.os.into_raw(move socket)
+    serve_on(fd, opts.config_path)
+}

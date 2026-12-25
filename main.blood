@@ -2,6 +2,52 @@ namespace bssh
 
 pub const VERSION: str = "0.1.0"
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("bsshd ${VERSION}\n")?
+/// The config path from `$BSSH_CONFIG`, else `$HOME/.config/bssh/config.toml`.
+priv fn default_config() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BSSH_CONFIG") is .Some(value) {
+        return value.clone()
+    }
+    let home = try {
+        std.os.env("HOME")?
+    } catch {
+        std.NotFound { .. } => return "config.toml",
+    }
+    let out = home.clone()
+    out.push("/.config/bssh/config.toml")
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let args = std.os.args()
+        let config_path = default_config()
+        let listen = ""
+        let show_version = false
+        let usage_error = false
+        let i: u64 = 0u64
+        while i < args.len() {
+            if args[i] == "--version" {
+                show_version = true
+                i += 1u64
+            } else if args[i] == "--config" && i + 1u64 < args.len() {
+                config_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--listen" && i + 1u64 < args.len() {
+                listen = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                usage_error = true
+                break
+            }
+        }
+        if usage_error {
+            std.sys.Stdio.eprintln("usage: bsshd [--config PATH] [--listen ADDR:PORT] [--version]")
+            2u8
+        } else if show_version {
+            std.sys.Stdio.write_out("bsshd ${VERSION}\n")?
+            0u8
+        } else {
+            bssh.daemon.run(bssh.daemon.Options { config_path: config_path, listen: listen })
+        }
+    }
 }

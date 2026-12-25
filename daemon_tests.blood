@@ -1,0 +1,441 @@
+namespace bssh.daemon
+
+/// A test client: its raw socket and the bytes received after its last whole line.
+priv struct Client { priv fd: i32, priv inbox: std.bytes.Bytes }
+
+/// Start a listener on an ephemeral loopback port; returns its raw fd and port.
+priv fn listen_loopback() -> (i32, u16) needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let fd = std.os.into_raw(move listener)
+    let name = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+    let len = std.os.SockLen { len: 128u32 }
+    let _ = std.os.Libc.getsockname(fd, mut name, mut len)?
+    let sa = std.os.sockaddr_decode(name, len.len)?
+    (fd, sa.port())
+}
+
+/// Connect a non-blocking test client to the loopback port.
+priv fn client(port: u16) -> Client needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    std.sys.Net.set_nonblocking(socket, true) ?? ()
+    Client { fd: std.os.into_raw(move socket), inbox: std.bytes.Bytes.with_capacity(8192) }
+}
+
+/// Close a test client's raw socket.
+priv fn close_client(c: Client) needs { std.sys.Net } {
+    let socket = std.os.from_raw(c.fd)
+    std.sys.Net.close_quiet(move socket)
+}
+
+/// Send one protocol line.
+priv fn send_line(c: Client, line: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_byte('\n')
+    let socket = std.os.from_raw(c.fd)
+    let failed: Option<std.sys.IoError> = try {
+        let _ = std.sys.Net.send_from(socket, out, 0u64)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let _ = std.os.into_raw(move socket)
+    match failed {
+        .Some(err) => fail err,
+        .None => (),
+    }
+}
+
+/// Take every whole line waiting on the client socket, keeping a partial line.
+priv fn collect(mut c: Client) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    let _ = read_some(c.fd, mut c.inbox)
+    let n = c.inbox.len()
+    let rest = loop (at: u64 = 0) {
+        let nl = std.bytes.find_byte(c.inbox, at, n, '\n')
+        if nl == n {
+            break at
+        }
+        let span = std.bytes.Span { off: at.to_u32(), len: (nl - at).to_u32() }
+        let line = try {
+            std.bytes.to_str(c.inbox.view_span(span))?
+        } catch {
+            std.Malformed { .. } => "",
+        }
+        out.push(line)
+        continue(nl + 1)
+    }
+    c.inbox.consume(rest)
+    out
+}
+
+/// Step the daemon, then collect new lines until one arrives or `tries` runs out.
+priv fn wait_lines(mut d: Daemon, mut c: Client, tries: u64) -> Vec<str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys, std.sys.SleepSys } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let n: u64 = 0u64
+    while n < tries {
+        let _ = step(mut d, 0u32)?
+        for line in collect(mut c) {
+            out.push(line.clone())
+        }
+        if out.len() > 0u64 {
+            return out
+        }
+        std.sys.SleepSys.usleep(2_000i32)
+        n += 1u64
+    }
+    out
+}
+
+/// Step the daemon `tries` times and collect every line that arrives.
+priv fn wait_window(mut d: Daemon, mut c: Client, tries: u64) -> Vec<str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys, std.sys.SleepSys } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let n: u64 = 0u64
+    while n < tries {
+        let _ = step(mut d, 0u32)?
+        for line in collect(mut c) {
+            out.push(line.clone())
+        }
+        std.sys.SleepSys.usleep(2_000i32)
+        n += 1u64
+    }
+    out
+}
+
+/// The number written after `key` in a line, or 0 when the line lacks it.
+priv fn field_u64(line: str, key: str) -> u64 {
+    let at = try {
+        line.find(key)?
+    } catch {
+        std.NotFound { .. } => return 0u64,
+    }
+    let digits = std.bytes.Bytes.new()
+    let i = at + key.len()
+    while i < line.len() {
+        let ch: u8 = line.byte(i)
+        if ch < '0' || ch > '9' {
+            break
+        }
+        digits.push_byte(ch)
+        i += 1u64
+    }
+    if digits.len() == 0u64 {
+        return 0u64
+    }
+    let text = try {
+        digits.to_str()?
+    } catch {
+        std.Malformed { .. } => return 0u64,
+    }
+    let n = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow {} => 0u64,
+    }
+    n
+}
+
+/// How many times `needle` appears in `text`.
+priv fn count_in(text: str, needle: str) -> u64 {
+    let n: u64 = 0u64
+    let from: u64 = 0u64
+    loop {
+        let at = try {
+            text.find_from(needle, from)?
+        } catch {
+            std.NotFound { .. } => return n,
+        }
+        n += 1u64
+        from = at + needle.len()
+    }
+}
+
+/// The decoded bytes of every `output` event line, as text.
+priv fn output_text(lines: Vec<str>) -> str {
+    let out = ""
+    for line in lines {
+        if !line.contains("\"type\":\"output\"") {
+            continue
+        }
+        let marker = "\"data\":\""
+        let at = try {
+            line.find(marker)?
+        } catch {
+            std.NotFound { .. } => continue,
+        }
+        let start = at + marker.len()
+        let end = loop (i: u64 = start) {
+            if i >= line.len() {
+                break i
+            }
+            if line.byte(i) == '"' {
+                break i
+            }
+            continue(i + 1u64)
+        }
+        let text = line[start..end]
+        let .Some(bytes) = bssh.wire.decode_data(text) else { continue }
+        let piece = ""
+        piece.push(std.text.from_utf8_lossy(bytes.view_of()))
+        out.push(piece)
+    }
+    out
+}
+
+/// Whether any line declares event `kind`.
+priv fn has_event(lines: Vec<str>, kind: str) -> bool {
+    let marker = "{\"type\":\""
+    for line in lines {
+        if !line.starts_with(marker) {
+            continue
+        }
+        let start = marker.len()
+        let end = loop (i: u64 = start) {
+            if i >= line.len() {
+                break i
+            }
+            if line.byte(i) == '"' {
+                break i
+            }
+            continue(i + 1u64)
+        }
+        if line[start..end] == kind {
+            return true
+        }
+    }
+    false
+}
+
+/// A `session.new` request line for `/bin/sh`.
+priv fn new_line(id: u64) -> str {
+    let out = "{\"id\":"
+    std.text.push_u64(mut out, id)
+    out.push(",\"type\":\"session.new\",\"program\":\"/bin/sh\",\"args\":[],\"cwd\":\"\",\"env\":{},\"rows\":24,\"cols\":80}")
+    out
+}
+
+/// A `session.input` request line for `s1`.
+priv fn input_line(id: u64, seq: u64, client: str, text: str) -> str {
+    let out = "{\"id\":"
+    std.text.push_u64(mut out, id)
+    out.push(",\"type\":\"session.input\",\"session\":\"s1\",\"client\":\"")
+    out.push(client)
+    out.push("\",\"seq\":")
+    std.text.push_u64(mut out, seq)
+    out.push(",\"data\":\"")
+    out.push(bssh.wire.encode_data(std.bytes.of_str(text).view_of()))
+    out.push("\"}")
+    out
+}
+
+/// A `session.attach` request line for `s1`.
+priv fn attach_line(id: u64, client: str, since: u64) -> str {
+    let out = "{\"id\":"
+    std.text.push_u64(mut out, id)
+    out.push(",\"type\":\"session.attach\",\"session\":\"s1\",\"client\":\"")
+    out.push(client)
+    out.push("\",\"since\":")
+    std.text.push_u64(mut out, since)
+    out.push("}")
+    out
+}
+
+/// Create the daemon state, treating a failure as a test result.
+priv fn open_case(listener: i32) -> std.Result<Daemon, std.sys.IoError> needs { std.sys.Net, std.sys.Poll } {
+    try { .Ok(new_state(listener, "")?) } catch { err => .Err(err) }
+}
+
+/// The shutdown request, its answer, and the cleanup shared by every case.
+priv fn close_case(mut d: Daemon, mut c: Client) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys, std.sys.SleepSys } fails { std.sys.IoError } {
+    send_line(c, "{\"id\":99,\"type\":\"server.shutdown\"}")?
+    let lines = wait_lines(mut d, mut c, 2000u64)?
+    assert lines.len() > 0u64
+    assert lines[0u64].contains("\"ok\":true")
+}
+
+/// The first test: one new session answers with its id and live pid.
+priv fn case_new(listener: i32, port: u16) -> std.Result<(), std.sys.IoError> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+    let state = open_case(listener)
+    let d = match state {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let outcome: std.Result<(), std.sys.IoError> = try {
+        let c = client(port)?
+        send_line(c, new_line(1u64))?
+        let lines = wait_lines(mut d, mut c, 3000u64)?
+        assert lines.len() > 0u64
+        assert lines[0u64].contains("\"ok\":true")
+        assert lines[0u64].contains("\"session\":\"s1\"")
+        assert field_u64(lines[0u64], "\"pid\":") > 0u64
+        close_case(mut d, mut c)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    finish(move d)
+    outcome
+}
+
+/// List reports the new session as alive.
+priv fn case_list(listener: i32, port: u16) -> std.Result<(), std.sys.IoError> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+    let state = open_case(listener)
+    let d = match state {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let outcome: std.Result<(), std.sys.IoError> = try {
+        let c = client(port)?
+        send_line(c, new_line(1u64))?
+        let first = wait_lines(mut d, mut c, 3000u64)?
+        assert first.len() > 0u64
+        assert first[0u64].contains("\"ok\":true")
+        send_line(c, "{\"id\":2,\"type\":\"session.list\"}")?
+        let lines = wait_lines(mut d, mut c, 3000u64)?
+        assert lines.len() > 0u64
+        assert lines[0u64].contains("\"sessions\":[")
+        assert lines[0u64].contains("\"id\":\"s1\"")
+        assert lines[0u64].contains("\"alive\":true")
+        close_case(mut d, mut c)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    finish(move d)
+    outcome
+}
+
+/// Attach replays the output that an input produced.
+priv fn case_attach(listener: i32, port: u16) -> std.Result<(), std.sys.IoError> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+    let state = open_case(listener)
+    let d = match state {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let outcome: std.Result<(), std.sys.IoError> = try {
+        let c = client(port)?
+        send_line(c, new_line(1u64))?
+        let first = wait_lines(mut d, mut c, 3000u64)?
+        assert first.len() > 0u64
+        assert first[0u64].contains("\"ok\":true")
+        send_line(c, input_line(2u64, 1u64, "c1", "echo hi\r"))?
+        let sent = wait_lines(mut d, mut c, 3000u64)?
+        assert sent.len() > 0u64
+        assert sent[0u64].contains("\"ok\":true")
+        send_line(c, attach_line(3u64, "c1", 0u64))?
+        let events = wait_window(mut d, mut c, 500u64)?
+        let text = output_text(events)
+        assert text.contains("hi")
+        close_case(mut d, mut c)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    finish(move d)
+    outcome
+}
+
+/// A repeated input sequence is applied once.
+priv fn case_dedupe(listener: i32, port: u16) -> std.Result<(), std.sys.IoError> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+    let state = open_case(listener)
+    let d = match state {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let outcome: std.Result<(), std.sys.IoError> = try {
+        let c = client(port)?
+        send_line(c, new_line(1u64))?
+        let first = wait_lines(mut d, mut c, 3000u64)?
+        assert first.len() > 0u64
+        assert first[0u64].contains("\"ok\":true")
+        let once = input_line(2u64, 1u64, "c1", "echo DUPX\r")
+        send_line(c, once)?
+        let one = wait_lines(mut d, mut c, 3000u64)?
+        assert one.len() > 0u64
+        let applied_one = field_u64(one[0u64], "\"applied\":")
+        assert applied_one == 1u64
+        send_line(c, once)?
+        let twice = wait_lines(mut d, mut c, 3000u64)?
+        assert twice.len() > 0u64
+        assert field_u64(twice[0u64], "\"applied\":") == applied_one
+        send_line(c, attach_line(3u64, "c1", 0u64))?
+        let events = wait_window(mut d, mut c, 500u64)?
+        let text = output_text(events)
+        assert text.contains("DUPX")
+        assert count_in(text, "DUPX") == 2u64
+        close_case(mut d, mut c)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    finish(move d)
+    outcome
+}
+
+/// Closing with kill tells an attached client that the session exited.
+priv fn case_close(listener: i32, port: u16) -> std.Result<(), std.sys.IoError> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+    let state = open_case(listener)
+    let d = match state {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let outcome: std.Result<(), std.sys.IoError> = try {
+        let watcher = client(port)?
+        let closer = client(port)?
+        send_line(watcher, new_line(1u64))?
+        let created = wait_lines(mut d, mut watcher, 3000u64)?
+        assert created.len() > 0u64
+        assert created[0u64].contains("\"session\":\"s1\"")
+        send_line(watcher, attach_line(2u64, "w1", 0u64))?
+        let attached = wait_lines(mut d, mut watcher, 3000u64)?
+        assert attached.len() > 0u64
+        send_line(closer, "{\"id\":3,\"type\":\"session.close\",\"session\":\"s1\",\"kill\":true}")?
+        let closed = wait_lines(mut d, mut closer, 3000u64)?
+        assert closed.len() > 0u64
+        assert closed[0u64].contains("\"ok\":true")
+        let events = wait_window(mut d, mut watcher, 500u64)?
+        assert has_event(events, "exited")
+        close_case(mut d, mut watcher)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    finish(move d)
+    outcome
+}
+
+test "session.new answers with a session id and a live pid" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        let (listener, port) = listen_loopback()?
+        case_new(listener, port)?
+    }
+}
+
+test "session.list shows a new session as alive" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        let (listener, port) = listen_loopback()?
+        case_list(listener, port)?
+    }
+}
+
+test "session.attach replays the output of an input" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        let (listener, port) = listen_loopback()?
+        case_attach(listener, port)?
+    }
+}
+
+test "a repeated input seq is applied once" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        let (listener, port) = listen_loopback()?
+        case_dedupe(listener, port)?
+    }
+}
+
+test "session.close with kill emits an exited event" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        let (listener, port) = listen_loopback()?
+        case_close(listener, port)?
+    }
+}
