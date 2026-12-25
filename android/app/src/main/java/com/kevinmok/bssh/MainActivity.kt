@@ -13,11 +13,14 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.kevinmok.bssh.daemon.DaemonClient
+import com.kevinmok.bssh.daemon.DaemonException
 import com.kevinmok.bssh.terminal.Screen
 import com.kevinmok.bssh.terminal.TerminalController
 import com.termux.terminal.TerminalSession
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
+import java.io.File
+import java.io.IOException
 
 /** GitHub dark canvas, the app's base colour. */
 internal val BACKGROUND_COLOR: Int = 0xFF0D1117.toInt()
@@ -29,6 +32,9 @@ private val FOREGROUND_COLOR: Int = 0xFFF0F6FC.toInt()
 private val MUTED_COLOR: Int = 0xFF8B949E.toInt()
 
 private const val LOG_TAG = "BSSH"
+
+/** A paired device's token, exactly as `bssh pair` writes it. */
+private val TOKEN_PATTERN: Regex = Regex("[0-9a-f]{64}")
 
 /**
  * One live daemon session in a [TerminalView], with a header that reports the
@@ -162,7 +168,7 @@ class MainActivity : Activity() {
         )
         setContentView(root)
 
-        val newClient = DaemonClient(BuildConfig.BSSH_HOST, BuildConfig.BSSH_PORT)
+        val newClient = DaemonClient(BuildConfig.BSSH_HOST, BuildConfig.BSSH_PORT, deviceToken())
         client = newClient
         val newController = TerminalController(newClient, screen, onEnd = { error -> showDisconnected(error) })
         controller = newController
@@ -198,9 +204,24 @@ class MainActivity : Activity() {
 
     private fun showDisconnected(error: Throwable?) {
         if (error != null) Log.w(LOG_TAG, "session ended", error)
-        runOnUiThread {
-            if (!isDestroyed) statusView.text = "Disconnected"
+        val text = if (error is DaemonException && error.code == "unauthorized") {
+            "Not paired"
+        } else {
+            "Disconnected"
         }
+        runOnUiThread {
+            if (!isDestroyed) statusView.text = text
+        }
+    }
+
+    /** The device token from this app's private storage, or null when absent or malformed. */
+    private fun deviceToken(): String? {
+        val token = try {
+            File(filesDir, "device.token").readText().trim()
+        } catch (e: IOException) {
+            return null
+        }
+        return if (TOKEN_PATTERN.matches(token)) token else null
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()

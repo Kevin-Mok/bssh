@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val bsshHost = providers.gradleProperty("bssh.host").getOrElse("127.0.0.1")
+
 android {
     namespace = "com.kevinmok.bssh"
     compileSdk = 36
@@ -17,7 +19,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.2.0"
-        buildConfigField("String", "BSSH_HOST", "\"127.0.0.1\"")
+        buildConfigField("String", "BSSH_HOST", "\"$bsshHost\"")
         buildConfigField("int", "BSSH_PORT", "2718")
     }
 
