@@ -138,9 +138,9 @@ Decisions:
   working without a token, while remote callers must present one.
 - The daemon binds to the Tailscale IPv4 (`tailscale ip -4`). Tailscale's
   WireGuard carries the encryption; BSSH still uses no Blood TLS.
-- Phase 3 cards, written when the phase starts: `wire-auth`,
-  `device-store`, `pair-cli`, `daemon-auth`, `android-token`,
-  `readme-auth`.
+- The phase 3 cards, the orchestrator loop and the evidence live in
+  [`plans/bssh-phase3.md`](bssh-phase3.md). It refines the loopback rule: a
+  caller is local when its IP equals the socket's own IP.
 
 ## Worker rules (read before any card)
 
