@@ -78,6 +78,10 @@ Facts checked on this PC on 2026-12-24:
   `close_kill` take `move s`, so closing consumes the session. A registry
   cannot hand a session out by value; it forwards calls by id and `remove`
   is the only way to take one out (then close it).
+- The client needs no extra package for a raw terminal:
+  `std.sys.Tty.raw_mode(fd: std.os.Fd) -> std.sys.TtyMode` restores the
+  previous mode, and `std.sys.Tty.winsize(fd)` reads the size.
+  `std.sys.Stdio.is_tty(fd)` and `std.os.term_winsize(fd)` also exist.
 - The first-party Blood package `pty` compiles one C source file, so Blood
   requires an explicit approval: `blood pkg add pty --allow-ffi`. The plan
   depends on PTYs, so this dependency is accepted. It is the only FFI
@@ -830,7 +834,7 @@ command, result.
   - `client` is limited to 1 to 32 bytes.
   - `session.list` output depends on `registry.Info` field order, so card
     `daemon` must not reorder or add `Info` fields.
-- 2026-12-24, `daemon`, commit `2209307`. The worker saw RED:
+- 2026-12-25, `daemon`, commit `2209307`. The worker saw RED:
   `FAIL daemon.blood: no such file`. The orchestrator re-ran
   `scripts/check daemon.blood 5`: `PASS daemon.blood 5 tests`, exit 0, three
   consecutive runs green. Registry (7), session (8), config (7), wire (12)
@@ -882,6 +886,17 @@ command, result.
     tick; measure it with many sessions before phase 5.
   - The attach tests use 2 ms sleeps and 500 to 3000 tries, so heavy load
     could flake them.
+- 2026-12-25, registry alive fix, commit `0db3ae4` (card `session-registry`
+  relaunch). The worker wrote the two new assertions first and saw RED with
+  the buggy code: `picked=8 executed=8 passed=6 failed=2`. GREEN:
+  `PASS registry.blood 8 tests`, exit 0. The orchestrator re-ran
+  `scripts/check registry.blood 6` (PASS, exit 0),
+  `scripts/check daemon.blood 5` (PASS, exit 0) and the ten-step live smoke
+  (PASS). The diff changes exactly the two inverted checks to `.is_none()`
+  and adds the live-session assertion.
+- The daemon's `session.list` workaround (`exit_status(...).is_none()`) is
+  redundant since `0db3ae4`; simplify it the next time `daemon.blood` is
+  edited.
 - 2026-12-24, `pty-session`, card commit `b0f2873`, perf follow-up
   `7dce426`, plus the package grant `1e99817`. The worker saw RED:
   `FAIL session.blood: no such file`. The orchestrator re-ran the done-check:
