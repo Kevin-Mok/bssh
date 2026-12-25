@@ -185,6 +185,60 @@ New file: `std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL`. Append:
 
 ## Cards
 
+### Card `pin-setup`
+
+Adds the owner's first PIN step: one script that asks for a 4-digit PIN on a
+terminal and stores it privately. Nothing reads the file yet; the daemon and the
+app still gate only on the device token, so this card is setup, not enforcement.
+
+- **Goal**: `scripts/set-pin` asks for a 4-digit PIN, stores it 0600 beside the
+  config, and `scripts/verify-pin` proves it without a terminal.
+- **Files**: create `scripts/set-pin`, `scripts/verify-pin` (both executable).
+- **Contract** for `scripts/set-pin`:
+  - Bash, `set -euo pipefail`. Flags: `-h|--help` prints usage and exits 0;
+    `--config PATH`; `--force`; `--plain`. Any other argument, positional or
+    unknown flag, is a usage error on stderr, exit 2.
+  - Target: `dir_of(PATH) + "/pin"` where `PATH` is `--config` if given, else
+    `$BSSH_CONFIG` if non-empty, else `$HOME/.config/bssh/config.toml`.
+    `dir_of` is the text before the last `/`, or `.` when there is no `/`. An
+    empty `$HOME` with no `--config` is an error, exit 1.
+  - Existing target without `--force`: `❌ A PIN already exists at PATH. Re-run
+    with --force to replace it.` on stderr, exit 1, before prompting. `--plain`
+    drops the glyph.
+  - Prompt `🔐 Enter a 4-digit PIN: ` on stderr. Read one line from stdin;
+    when stdin is a tty (`[ -t 0 ]`) read it with echo off and write the new
+    line to stderr. EOF, an empty value, or anything that is not exactly 4
+    characters each in `0-9` is `❌ PIN must be exactly 4 digits.` on stderr,
+    exit 2, and nothing is created.
+  - Create the directory when missing with mode 0700 and
+    `chmod 700` only a directory this run created. Write `PIN` plus `\n` to the
+    target with umask 077 and `chmod 600`. Any write failure is exit 1.
+  - On success print the target path and a newline on stdout and nothing else
+    there, print `✅ PIN saved` on stderr, exit 0. The script never prints the
+    PIN on any path, including errors.
+- **RED then GREEN**: write `scripts/verify-pin` first. RED: it prints
+  `FAIL missing scripts/set-pin`. Then write `scripts/set-pin` until it prints
+  six PASS lines and `PASS set-pin 6 checks`.
+- **Contract** for `scripts/verify-pin`:
+  - Same usage shape as `scripts/verify-shells`: `-h|--help` usage, any
+    argument exit 2, `cd "$(dirname "$0")/.."`, one `mktemp -d` removed by a
+    trap, `FAIL` on stderr and exit 1 for each check, exit 0 only after the
+    last.
+  - Six checks: (1) `bash -n` both scripts, plus `shellcheck` both when the
+    command exists, skipping with a note when it does not. (2) A fresh
+    `--config "$T/c.toml"` run writes `$T/pin`, stdout is exactly that path,
+    mode 600, content `1234`. (3) The created directory is 700 and an existing
+    755 directory stays 755. (4) A second run exits 1 and leaves the file
+    unchanged; `--force` then replaces `1234` with `5678`. (5) Empty, `123`,
+    `12345`, `12a4` and `abcd` each exit 2 and create no file. (6) `--bogus`
+    exits 2, `-h` exits 0, and a default run under a temporary `HOME` with
+    `BSSH_CONFIG` unset writes `$HOME/.config/bssh/pin` while
+    `BSSH_CONFIG="$T/b/c.toml"` writes `$T/b/pin`.
+  - The PIN itself never appears in a message or a log; tests read the file.
+- **Done-check**: `scripts/verify-pin` prints six PASS lines then
+  `PASS set-pin 6 checks` and exits 0.
+- **Commit**: `feat(pin): ask for and store a 4-digit PIN`
+
 ### Card `wire-auth`
 
 - **Goal**: the daemon can read `id` and `token` from a line before decoding it.
@@ -449,6 +503,7 @@ New file: `std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL`. Append:
 
 ## Progress
 
+- [ ] `pin-setup`
 - [ ] `wire-auth`
 - [ ] `device-store`
 - [ ] `pair-cli`
@@ -463,6 +518,9 @@ New file: `std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL`. Append:
   (`PASS probe.blood 2 tests`). A client connecting to this PC's own Tailscale
   address showed peer equal to local and not loopback. The offline Android
   build passed. `scripts/verify-auth` and the phone commands have not run.
+- Card `pin-setup`, 2026-12-25: added at the owner's request, "simple script to
+  ask me for 4 digit on cli". It stores the PIN but enforces nothing yet; the
+  daemon and app still gate only on the device token.
 
 ## Final verification
 
@@ -470,7 +528,7 @@ The orchestrator runs this after the last card, then reports to the owner:
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc"
-blood lint && scripts/verify-auth && scripts/verify-shells && (cd android && ./gradlew --offline :app:testDebugUnitTest :app:assembleDebug) && git status -sb
+blood lint && scripts/verify-auth && scripts/verify-shells && scripts/verify-pin && (cd android && ./gradlew --offline :app:testDebugUnitTest :app:assembleDebug) && git status -sb
 ```
 
 Ask user, needs the Pixel 9: run the README's Pair A Phone steps, turn Wi-Fi
@@ -479,9 +537,12 @@ off, and open a session over mobile data. Then delete the `pixel9` line from
 
 ## Risks, scope and rollback
 
-- **PIN is not in this plan.** `plans/bssh.md` asks for a PIN plus the device
-  credential, but the settled phase 3 card list has no PIN card. Keep the
-  phase 3 box in `plans/bssh.md` unticked until the owner adds or drops it.
+- **PIN is setup only in this plan.** `pin-setup` stores a 4-digit PIN on the
+  PC with mode 0600. Nothing checks it yet: the daemon, the app and the protocol
+  still gate only on the device token, and the app has no PIN screen. A later
+  card must require the PIN as well as the device credential, and only that card
+  lets `plans/bssh.md`'s phase 3 box be ticked. The owner adds or drops that
+  card there.
 - Remote shutdown works over the protocol with a paired token. The app has no
   shutdown button.
 - Orchestrator and worker are the same model, so they can share a blind spot.
