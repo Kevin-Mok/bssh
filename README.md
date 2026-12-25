@@ -20,7 +20,7 @@ replace Fish without rebuilding the Android client.
 | JSON lines | The wire format in `wire.blood` | Readable over `nc`, trivial to test line by line, and the same frames serve the PC client and the Android app |
 | Clang 19 through `scripts/cc` | The C compiler Blood drives for its C sources | Finds a working Clang without changing the machine's environment |
 | `scripts/check` | Type-check, lint, then run one file's tests | One deterministic RED-then-GREEN gate per build card |
-| Tailscale (planned, phase 3) | The only network the phone may use | WireGuard supplies the encryption, so BSSH never trusts pre-alpha cryptography |
+| Tailscale | The only network the phone may use: the daemon binds only to loopback or a Tailscale address | WireGuard supplies the encryption, so BSSH never trusts pre-alpha cryptography |
 | Kotlin and the Termux terminal view | The Android client in `android/` | Apache-2.0 emulator view, built from source, so the session layer can talk to the daemon |
 | i3 and Kitty (planned, phase 4) | Existing desktop windows in the sidebar | Kitty remote control exposes window titles and input; its output is polled, not streamed |
 
@@ -36,7 +36,8 @@ The daemon owns every session. A client connection only borrows one, so a
 dropped connection never ends a shell. Input frames carry a client id and a
 sequence number, which lets a reconnect skip input the daemon already ran.
 The PC client and the Android app both reach the daemon on loopback; the app
-uses `adb reverse` until phase 3 replaces it with Tailscale.
+can instead target the PC's Tailscale address, and every remote request then
+has to carry a paired device token.
 
 ## Status
 
@@ -44,7 +45,11 @@ Phase 1, the Blood PTY backend, is complete: a daemon owns pseudoterminals,
 a PC client drives it, and Fish and Bash both pass the compatibility check.
 Phase 2 adds the Android client, which builds on this machine and renders a
 live daemon session on the cached emulator.
-Every card below has its commit, done-check and evidence in `plans/bssh.md`.
+Phase 3 lets the paired Pixel 9 reach the daemon over Tailscale: the daemon
+binds only to loopback or a Tailscale address, and every remote request has to
+carry a paired device token. The PIN is stored on the PC but not enforced yet.
+Phase 1 and 2 cards record their commit, done-check and evidence in
+`plans/bssh.md`; phase 3 cards do the same in `plans/bssh-phase3.md`.
 
 | Card | State |
 | --- | --- |
@@ -64,12 +69,20 @@ Every card below has its commit, done-check and evidence in `plans/bssh.md`.
 | `terminal-activity` | done |
 | `gboard-check` | checklist written; Pixel 9 run pending |
 | `readme-android` | done |
+| `pin-setup` | done; stores the PIN, nothing checks it yet |
+| `wire-auth` | done |
+| `device-store` | done |
+| `pair-cli` | done |
+| `daemon-auth` | done |
+| `android-token` | done |
+| `android-connect` | done |
+| `readme-auth` | done |
 
 The Fish and Bash evidence is in [docs/shell-compat.md](docs/shell-compat.md).
 
-Later phases: Tailscale access with pairing and a PIN, the Gboard checks on
-the real Pixel 9, the Kitty sidebar with live titles, Mosh-style roaming,
-then interface polish and an APK.
+Later work: the Gboard checks on the real Pixel 9, a PIN prompt on the PC and
+in the app, the Kitty sidebar with live titles, Mosh-style roaming, then
+interface polish and an APK.
 
 ## Install And Build
 
@@ -106,6 +119,7 @@ Then exactly one command:
 | Command | What it does | Prints on success |
 | --- | --- | --- |
 | `daemon [--config PATH] [--listen ADDR:PORT]` | Runs the server in the foreground. `--config` defaults to `$BSSH_CONFIG`, else `~/.config/bssh/config.toml`; `--listen` overrides the config value. | log lines on stderr |
+| `pair --name NAME [--config PATH]` | Pairs a device without a running daemon: writes `NAME.token` under `devices/` beside the config and appends its line to `devices.toml`. `--config` defaults the same way as `daemon`. | the token file path |
 | `new [--shell PROGRAM] [--arg ARG]... [--cwd DIR] [--rows R] [--cols C] [--env K=V]...` | Starts a session. A repeated `--arg` builds the argv; omitted flags fall back to the config shell and defaults. | the session id |
 | `list` | Lists every session, live or exited. | one tab-separated row: id, `pid=`, `alive` or `exited`, program, cwd, `ROWSxCOLS` |
 | `pid ID` | Prints the pid of session `ID`. | the pid |
@@ -139,8 +153,11 @@ protocol, so the phone drives the same sessions as the PC client.
 ![The BSSH app on an Android emulator: the header reads BSSH, session s4 pid=974325, with a DISCONNECT button; the terminal shows the bssh-demo$ prompt, the command printf "BSSH: real daemon, real PTY\n"; ls /tmp/bssh-demo, its output, and the files notes.md and welcome.txt](assets/bssh-android-terminal.png)
 
 Phase 2 reaches the daemon over loopback: `adb reverse tcp:2718 tcp:2718`
-maps the phone's `127.0.0.1:2718` to the PC. Build it with JDK 17 and the
-Android SDK (`compileSdk 36`); the app targets `minSdk 26`. The screenshot
+maps the phone's `127.0.0.1:2718` to the PC. For the Tailscale route, build
+with `-Pbssh.host` set to the PC's address and copy the paired token to
+`files/device.token`; [Pair A Phone](#pair-a-phone) lists the commands. Build
+it with JDK 17 and the Android SDK (`compileSdk 36`); the app targets
+`minSdk 26`. The screenshot
 was captured headless on the cached `Medium_Phone_API_36.1` emulator with a
 Bash session whose prompt is `bssh-demo$ `, so no user or host name appears.
 
@@ -159,6 +176,28 @@ checked by hand on the Pixel 9 with
 [docs/gboard-check.md](docs/gboard-check.md): swipe a word, accept a
 suggestion, correct a committed word and use Ctrl-C. Those device steps are
 still pending.
+
+## Pair A Phone
+
+Pairing writes a token file on the PC and one line in `devices.toml`, both
+beside the config. The phone sends that token with every request, and the
+daemon binds only to a loopback or Tailscale address.
+
+> These steps have not been run on a real Pixel 9 yet. `tailscale ip -4`
+> keeps the address out of this repository, so nothing here needs editing.
+
+```bash
+build/bssh pair --name pixel9
+build/bssh daemon --listen "$(tailscale ip -4):2718"
+(cd android && ./gradlew -Pbssh.host="$(tailscale ip -4)" :app:assembleDebug)
+scripts/check-android --install
+adb shell "run-as com.kevinmok.bssh sh -c 'mkdir -p files && cat > files/device.token'" < ~/.config/bssh/devices/pixel9.token
+build/bssh --server "$(tailscale ip -4):2718" list
+```
+
+To revoke the phone, delete its line from `~/.config/bssh/devices.toml`; its
+next request is refused. A session it already has attached stays attached
+until that connection closes.
 
 ## Day-To-Day Use
 
@@ -187,6 +226,9 @@ The whole protocol is exercised end to end by `scripts/verify-shells`, which
 starts its own daemon and temporary config, drives real Fish and Bash sessions
 and prints six PASS lines. How it works, the expected output and the manual
 check are in [docs/shell-compat.md](docs/shell-compat.md).
+`scripts/verify-auth` builds the binary, pairs a device into a temporary
+config, and prints five PASS lines covering local access, a refused remote
+caller, a paired remote caller and a revoked device.
 
 ## Configuration
 
@@ -208,7 +250,10 @@ line number that failed.
 ## Protocol
 
 One JSON object per line. Bytes travel as base64. A request always carries
-`id`; the response repeats it.
+`id`; the response repeats it. A request from another machine also carries
+`token`, the 64 lowercase hex characters in that device's `.token` file. The
+PC client always omits it, because a caller whose peer address equals the
+daemon's own address needs no token.
 
 ```json
 {"id":1,"type":"session.new","program":"/usr/bin/fish","args":[],"cwd":"","env":{},"rows":24,"cols":80}
@@ -221,10 +266,20 @@ One JSON object per line. Bytes travel as base64. A request always carries
 
 ## Security
 
-Phase 1 listens on loopback only: do not expose it to a network. Device
-pairing, a PIN and the device credential arrive in phase 3, together with the
-Tailscale-only bind. BSSH does not use Blood's TLS or cryptography. The
-existing public SSH and Mosh access is untouched.
+The daemon binds only to an IPv4 loopback address or a Tailscale address
+(first octet 100, second 64 to 127) and refuses anything else, so it cannot be
+opened to the wider network by accident. Every request from another machine
+must carry a paired device token, compared in constant time; a caller on this
+same PC needs none, because local control and shutdown would otherwise lock
+out. Pairing writes `devices.toml` and one 0600 token file per device beside
+the config, and Tailscale's WireGuard is the only encryption: BSSH uses no
+cryptography of its own.
+
+The limits are worth stating. Nothing checks the stored PIN yet; it is setup
+only. Any process on this PC can drive BSSH without a token. Deleting a device
+from `devices.toml` refuses that device's next request but does not cut a
+stream it already has attached. The existing public SSH and Mosh access is
+untouched.
 
 ## Roadmap And Plan
 
