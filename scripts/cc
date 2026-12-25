@@ -1,0 +1,7 @@
+#!/bin/sh
+# C compiler for Blood: Clang 19 or later. Override with BSSH_CLANG=/path/to/clang.
+for c in "${BSSH_CLANG:-}" clang-19 clang-20 clang-21 clang; do
+  [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && { exec "$c" "$@"; }
+done
+echo "scripts/cc: no Clang found. Run: sudo apt install clang-19 lld-19" >&2
+exit 127

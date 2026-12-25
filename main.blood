@@ -1,0 +1,7 @@
+namespace bssh
+
+pub const VERSION: str = "0.1.0"
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("bsshd ${VERSION}\n")?
+}

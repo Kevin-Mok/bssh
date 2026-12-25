@@ -1,0 +1,5 @@
+namespace bssh
+
+test "version is 0.1.0" {
+    assert VERSION == "0.1.0"
+}

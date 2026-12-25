@@ -1,0 +1,7 @@
+Package {
+    name: "bssh"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    entry: "bssh.main"
+    deps: [Dep { name: "pty", source: .Blood, allow_ffi: true }]
+}
