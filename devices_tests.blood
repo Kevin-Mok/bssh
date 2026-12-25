@@ -1,0 +1,74 @@
+namespace bssh.devices
+
+/// 33 characters: one past the longest valid device name.
+const LONG_NAME: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+/// 64 characters of hex that no `pair` produced.
+const WRONG_TOKEN: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+test "dir_of returns the text before the last slash" {
+    assert dir_of("/a/b/config.toml") == "/a/b"
+    assert dir_of("config.toml") == "."
+}
+
+test "valid_name accepts lowercase names and rejects the rest" {
+    assert valid_name("pixel9")
+    assert !valid_name("")
+    assert !valid_name("../x")
+    assert !valid_name("A")
+    assert !valid_name(LONG_NAME)
+}
+
+test "a paired token is authorized" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("bssh-devices")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = pair(t.path(), "pixel9")?
+        let raw = std.sys.Fs.read_text(path)?
+        assert authorized(t.path(), raw.trim())
+    }
+}
+
+test "pair writes both files with mode 0600" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("bssh-devices")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = pair(t.path(), "pixel9")?
+        let token_mode = std.sys.Fs.stat(path)?.mode
+        let list_mode = std.sys.Fs.stat("${t.path()}/devices.toml")?.mode
+        let mask: u16 = 511
+        let private: u16 = 384
+        assert (token_mode & mask) == private
+        assert (list_mode & mask) == private
+    }
+}
+
+test "pairing the same name twice is Invalid and keeps the first token" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("bssh-devices")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = pair(t.path(), "pixel9")?
+        let raw = std.sys.Fs.read_text(path)?
+        let first = raw.trim()
+        match try pair(t.path(), "pixel9") {
+            .Err(Error.Invalid { .. }) => {}
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+        assert authorized(t.path(), first)
+    }
+}
+
+test "a missing file, an empty token and a wrong token are refused" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("bssh-devices")?
+        defer std.test.TempDir.close_quiet(move t)
+        assert !authorized(t.path(), "")
+        assert !authorized(t.path(), WRONG_TOKEN)
+        let path = pair(t.path(), "pixel9")?
+        assert !authorized(t.path(), "")
+        assert !authorized(t.path(), WRONG_TOKEN)
+        let raw = std.sys.Fs.read_text(path)?
+        assert authorized(t.path(), raw.trim())
+    }
+}

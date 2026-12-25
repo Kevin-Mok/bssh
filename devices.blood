@@ -1,0 +1,149 @@
+namespace bssh.devices
+
+/// A refused pairing or a filesystem failure. No message holds a token.
+pub enum Error { Invalid { message: str }, Io { message: str } }
+
+/// The text before the last `/` in `config_path`, or "." when there is no `/`.
+pub fn dir_of(config_path: str) -> str {
+    let last = 0u64
+    let found = false
+    for i in 0..config_path.len() {
+        if config_path.byte(i) == '/' {
+            last = i
+            found = true
+        }
+    }
+    if !found { return "." }
+    let out = ""
+    out.push(config_path[0..last])
+    out
+}
+
+/// Whether `name` is 1 to 32 characters, each `a-z`, `0-9` or `-`.
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = c >= 'a' && c <= 'z'
+        let digit = c >= '0' && c <= '9'
+        if !(letter || digit || c == '-') { return false }
+    }
+    true
+}
+
+/// Pair `name` in `dir`: write its token file and one `devices.toml` line.
+pub fn pair(dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { Error } {
+    if !valid_name(name) { fail Error.Invalid { message: "invalid device name" } }
+    if listed(dir, name)? { fail Error.Invalid { message: "device name already paired" } }
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail Error.Io { message: "device directory could not be created" },
+    }
+    let devices = "${dir}/devices"
+    let present = try { std.sys.Fs.exists(devices)? } catch {
+        std.sys.IoError { .. } => fail Error.Io { message: "device directory could not be read" },
+    }
+    if !present {
+        try { std.sys.Fs.create_dir_mode(devices, 448)? } catch {
+            std.sys.IoError { .. } => fail Error.Io { message: "device directory could not be created" },
+        }
+    }
+    let token = try { new_token()? } catch {
+        std.os.Errno { .. } => fail Error.Io { message: "token could not be generated" },
+    }
+    let path = "${devices}/${name}.token"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+    try { write_private(path, "${token}\n", flags)? } catch {
+        std.os.Errno { .. } => fail Error.Io { message: "token file could not be created" },
+    }
+    let append = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND
+    try { write_private("${dir}/devices.toml", "${name} = \"${token}\"\n", append)? } catch {
+        std.os.Errno { .. } => fail Error.Io { message: "devices.toml could not be written" },
+    }
+    path
+}
+
+/// Whether `token` matches any paired device in `dir/devices.toml`.
+pub fn authorized(dir: str, token: str) -> bool needs { std.sys.Fs } {
+    if token.len() != 64 { return false }
+    let raw = try { std.sys.Fs.read_text("${dir}/devices.toml")? } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let ok = false
+    for line in raw.lines() {
+        match entry_of(line) {
+            .Some((_, stored)) => {
+                if same(stored, token) { ok = true }
+            }
+            .None => {},
+        }
+    }
+    ok
+}
+
+/// Whether `devices.toml` already lists `name`.
+priv fn listed(dir: str, name: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let path = "${dir}/devices.toml"
+    let present = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail Error.Io { message: "devices.toml could not be read" },
+    }
+    if !present { return false }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Error.Io { message: "devices.toml could not be read" },
+        std.Malformed { .. } => fail Error.Io { message: "devices.toml is not valid UTF-8" },
+    }
+    let has = false
+    for line in raw.lines() {
+        match entry_of(line) {
+            .Some((found, _)) => {
+                if found == name { has = true }
+            }
+            .None => {},
+        }
+    }
+    has
+}
+
+/// The name and token of a line that is exactly `NAME = "TOKEN"`.
+priv fn entry_of(line: str) -> Option<(str, str)> {
+    let text = line.trim()
+    let parts = text.split(" = ")
+    if parts.len() != 2 { return .None }
+    if !valid_name(parts[0]) { return .None }
+    let value = parts[1]
+    if value.len() != 66 { return .None }
+    if !value.starts_with("\"") || !value.ends_with("\"") { return .None }
+    let name = ""
+    name.push(parts[0])
+    let token = ""
+    token.push(value[1..65])
+    .Some((name, token))
+}
+
+/// Whether two tokens are equal, taking the same time for every byte.
+priv fn same(a: str, b: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+/// A new token: 32 random bytes as 64 lowercase hex characters.
+priv fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32u64)?
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Write `text` to `path` opened with `flags`, creating it with mode 0600.
+priv fn write_private(path: str, text: str, flags: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open_bytes(std.bytes.of_str(path).view_of(), flags, 384u32)?
+    let raw = std.os.into_raw(move fd)
+    let failed: Option<std.os.Errno> = try {
+        std.os.write_raw_all(raw, std.bytes.of_str(text).view_of())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    std.os.close_quiet(std.os.from_raw(raw))
+    match failed {
+        .Some(err) => fail err,
+        .None => (),
+    }
+}
