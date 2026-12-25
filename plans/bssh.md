@@ -152,7 +152,7 @@ One worker per card, in this order:
 
 - [x] `project-scaffold`
 - [x] `shell-config`
-- [ ] `pty-session`
+- [x] `pty-session`
 - [ ] `session-registry`
 - [ ] `wire-protocol`
 - [ ] `daemon`
@@ -742,12 +742,50 @@ command, result.
     string arrays on one line. Adding the `toml` package would have edited
     `package.blood`, which the card forbids. Any other TOML feature fails
     with `Parse`.
+- 2026-12-24, `pty-session`, card commit `b0f2873`, perf follow-up
+  `7dce426`, plus the package grant `1e99817`. The worker saw RED:
+  `FAIL session.blood: no such file`. The orchestrator re-ran the done-check:
+  `scripts/check session.blood 6` printed `PASS session.blood 8 tests`, exit
+  0 (`picked=8 executed=8 passed=8 failed=0`); `scripts/check config.blood 7`
+  and `scripts/check main.blood 1` printed PASS, exit 0. The card commit
+  holds only `session.blood` and `session_tests.blood`.
+
+  Ratified deviations:
+
+  - `package.blood` gained `ffi: .Some { value: Ffi {} }` in `1e99817`.
+    Card `project-scaffold` omits it, but a test cannot wire `pty.PtySys`
+    without the package-level FFI grant, and every later card needs it too.
+  - Blood rejects `s: mut Session`; parameters are written `mut s: Session`.
+  - `spawn` takes `move spec` and `close_hup`/`close_kill` take `move s`:
+    `pty.Pty` is linear, so closing consumes the session. Card
+    `session-registry` must `remove` before it closes, and a session that
+    exited on its own stays listed with `alive = false` until `remove`.
+  - `first_seq` returns 0 on empty history, and `read` adds no chunk for a
+    zero-byte read (timeout or end of file), so kept `seq` values have no
+    gaps.
+  - An eighth test, `history drops its oldest chunks past the cap`, streams
+    real 4 MiB through `yes` and caught a stale-`total` bug in `trim`. The
+    orchestrator then rejected the first `trim`, which cloned the whole kept
+    history with `Vec.slice` on every read once the cap was reached; the
+    perf commit reverses, pops and reverses again so no kept bytes are
+    copied. Measured in a throwaway package: about 0.3 ms instead of
+    45 to 85 ms for 200 front drops of 600 chunks.
+
+  This card has two commits, not one, because the second fixes a review
+  finding the tests could not catch. `git revert 7dce426 b0f2873 1e99817`
+  undoes the card.
 
 ## Risks, edge cases and rollback
 
 - Blood is pre-alpha. The toolchain is pinned. To roll back a Blood change,
   revert the commit that made it.
 - Every card is one commit of its own files. `git revert <sha>` undoes it.
+  Card `pty-session` adds a second perf commit for a review finding; revert
+  all three hashes named in its evidence entry to undo that card.
+- A `session.Session` is affine: dropping it without `close_hup` or
+  `close_kill` leaks the child and its PTY descriptor. Every caller must
+  close, so `session.close` in the daemon removes the session rather than
+  leaving it listed as alive.
 - Stopping the daemon hangs up every session it owns, exactly like closing a
   terminal window. Phase 5 decides whether sessions can survive a daemon
   restart.
