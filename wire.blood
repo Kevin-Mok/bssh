@@ -1,0 +1,342 @@
+namespace bssh.wire
+
+/// A signal a client asks the daemon to deliver to a session.
+@derive(Copy)
+pub enum Signal { Int, Term, Hup, Quit, Kill }
+
+/// One client request, decoded from exactly one JSON line.
+pub enum Request {
+    SessionNew { id: u64, program: str, args: Vec<str>, cwd: str, env: Vec<(str, str)>, rows: u16, cols: u16 }
+    SessionInput { id: u64, session: str, client: str, seq: u64, data: Vec<u8> }
+    SessionResize { id: u64, session: str, rows: u16, cols: u16 }
+    SessionSignal { id: u64, session: str, signal: Signal }
+    SessionList { id: u64 }
+    SessionAttach { id: u64, session: str, client: str, since: u64 }
+    SessionDetach { id: u64, session: str }
+    SessionClose { id: u64, session: str, kill: bool }
+    ServerShutdown { id: u64 }
+}
+
+/// One daemon-to-client event, encoded as exactly one JSON line.
+pub enum Event {
+    Replay { session: str, from_seq: u64, dropped: u64 }
+    Output { session: str, seq: u64, data: Vec<u8> }
+    Exited { session: str, code: Option<u32>, signal: Option<u32> }
+}
+
+/// The error codes a response may carry.
+pub const ERROR_CODES: [str; 5] = ["bad_request", "unknown_session", "spawn_failed", "unauthorized", "unsupported"]
+
+/// Why a line is not a valid request.
+@derive(Copy)
+priv enum Bad { BadRequest }
+
+/// The tagged shape `std.Json` reads a request line into, before defaults and
+/// validation turn it into a `Request`.
+@derive(std.Json)
+@std.Json(tag: "type")
+priv enum RawRequest {
+    @std.Json(rename: "session.new") SessionNew { id: Option<u64>, program: Option<str>, args: Option<Vec<str>>, cwd: Option<str>, env: Option<Map<str, str>>, rows: Option<u16>, cols: Option<u16> }
+    @std.Json(rename: "session.input") SessionInput { id: Option<u64>, session: Option<str>, client: Option<str>, seq: Option<u64>, data: Option<str> }
+    @std.Json(rename: "session.resize") SessionResize { id: Option<u64>, session: Option<str>, rows: Option<u16>, cols: Option<u16> }
+    @std.Json(rename: "session.signal") SessionSignal { id: Option<u64>, session: Option<str>, signal: Option<str> }
+    @std.Json(rename: "session.list") SessionList { id: Option<u64> }
+    @std.Json(rename: "session.attach") SessionAttach { id: Option<u64>, session: Option<str>, client: Option<str>, since: Option<u64> }
+    @std.Json(rename: "session.detach") SessionDetach { id: Option<u64>, session: Option<str> }
+    @std.Json(rename: "session.close") SessionClose { id: Option<u64>, session: Option<str>, kill: Option<bool> }
+    @std.Json(rename: "server.shutdown") ServerShutdown { id: Option<u64> }
+}
+
+/// Decode one request line; `Err` holds the error code `bad_request`.
+pub fn decode_request(line: str) -> Result<Request, str> {
+    try { .Ok(request_of(line)?) } catch { Bad.BadRequest => .Err("bad_request") }
+}
+
+/// Decode one request, failing when a required field is missing or malformed.
+priv fn request_of(line: str) -> Request fails { Bad } {
+    let .Some(raw) = parse(line) else { fail Bad.BadRequest }
+    match move raw {
+        RawRequest.SessionNew { id, program, args, cwd, env, rows, cols } => Request.SessionNew {
+            id: require_id(id)?
+            program: program ?? ""
+            args: args ?? []
+            cwd: cwd ?? ""
+            env: env_pairs(mut env)
+            rows: rows ?? 24u16
+            cols: cols ?? 80u16
+        },
+        RawRequest.SessionInput { id, session, client, seq, data } => Request.SessionInput {
+            id: require_id(id)?
+            session: require_str(session)?
+            client: require_client(client)?
+            seq: require_u64(seq)?
+            data: data_of(data ?? "")?
+        },
+        RawRequest.SessionResize { id, session, rows, cols } => Request.SessionResize {
+            id: require_id(id)?
+            session: require_str(session)?
+            rows: require_u16(rows)?
+            cols: require_u16(cols)?
+        },
+        RawRequest.SessionSignal { id, session, signal } => Request.SessionSignal {
+            id: require_id(id)?
+            session: require_str(session)?
+            signal: signal_of(require_str(signal)?)?
+        },
+        RawRequest.SessionList { id } => Request.SessionList { id: require_id(id)? },
+        RawRequest.SessionAttach { id, session, client, since } => Request.SessionAttach {
+            id: require_id(id)?
+            session: require_str(session)?
+            client: require_client(client)?
+            since: since ?? 0
+        },
+        RawRequest.SessionDetach { id, session } => Request.SessionDetach {
+            id: require_id(id)?
+            session: require_str(session)?
+        },
+        RawRequest.SessionClose { id, session, kill } => Request.SessionClose {
+            id: require_id(id)?
+            session: require_str(session)?
+            kill: kill ?? false
+        },
+        RawRequest.ServerShutdown { id } => Request.ServerShutdown { id: require_id(id)? },
+    }
+}
+
+/// Parse a request line, or nothing when it is not one tagged JSON object.
+priv fn parse(line: str) -> Option<RawRequest> {
+    try { .Some(std.json.decode<RawRequest>(line)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The request id, required on every request.
+priv fn require_id(id: Option<u64>) -> u64 fails { Bad } {
+    let .Some(v) = id else { fail Bad.BadRequest }
+    v
+}
+
+/// A required string field.
+priv fn require_str(move o: Option<str>) -> str fails { Bad } {
+    let .Some(v) = o else { fail Bad.BadRequest }
+    v
+}
+
+/// A required non-zero count.
+priv fn require_u64(o: Option<u64>) -> u64 fails { Bad } {
+    let .Some(v) = o else { fail Bad.BadRequest }
+    v
+}
+
+/// A required terminal dimension.
+priv fn require_u16(o: Option<u16>) -> u16 fails { Bad } {
+    let .Some(v) = o else { fail Bad.BadRequest }
+    v
+}
+
+/// A required client id: 1 to 32 characters long.
+priv fn require_client(move o: Option<str>) -> str fails { Bad } {
+    let v = require_str(move o)?
+    if v.is_empty() || v.len() > 32 {
+        fail Bad.BadRequest
+    }
+    v
+}
+
+/// The request env object as overlay pairs, in the order it was written.
+priv fn env_pairs(mut o: Option<Map<str, str>>) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let .Some(map) = o else { return pairs }
+    let keys: Vec<str> = []
+    for key in map.keys_view() { keys.push(key.clone()) }
+    for key in keys {
+        let .Some(value) = map.remove(key.clone()) else { continue }
+        pairs.push((key.clone(), value))
+    }
+    pairs
+}
+
+/// The wire signal name as a signal.
+priv fn signal_of(name: str) -> Signal fails { Bad } {
+    if name == "INT" { return .Int }
+    if name == "TERM" { return .Term }
+    if name == "HUP" { return .Hup }
+    if name == "QUIT" { return .Quit }
+    if name == "KILL" { return .Kill }
+    fail Bad.BadRequest
+}
+
+/// Decode `data` field text into the bytes it carries.
+priv fn data_of(text: str) -> Vec<u8> fails { Bad } {
+    let encoded = std.bytes.of_str(text)
+    try { std.enc.base64_decode_vec(encoded.view_of(), std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => fail Bad.BadRequest,
+    }
+}
+
+/// Encode `bytes` for a `data` field.
+pub fn encode_data(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+/// Decode a `data` field, or nothing when it is not base64.
+pub fn decode_data(text: str) -> Option<Vec<u8>> {
+    let encoded = std.bytes.of_str(text)
+    try { .Some(std.enc.base64_decode_vec(encoded.view_of(), std.enc.Base64.Standard)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Encode a successful response line.
+pub fn encode_ok(id: u64, session: Option<str>, pid: Option<u64>, applied: Option<u64>, sessions: Option<Vec<bssh.registry.Info>>) -> str {
+    let out = ""
+    out.push("{\"id\":")
+    std.text.push_u64(mut out, id)
+    out.push(",\"ok\":true")
+    if session is .Some(name) {
+        out.push(",\"session\":")
+        push_str_json(mut out, name)
+    }
+    if pid is .Some(value) {
+        out.push(",\"pid\":")
+        std.text.push_u64(mut out, value)
+    }
+    if applied is .Some(value) {
+        out.push(",\"applied\":")
+        std.text.push_u64(mut out, value)
+    }
+    if sessions is .Some(infos) {
+        out.push(",\"sessions\":[")
+        let first = true
+        for info in infos {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"id\":")
+            push_str_json(mut out, info.id)
+            out.push(",\"pid\":")
+            std.text.push_u64(mut out, info.pid)
+            out.push(",\"program\":")
+            push_str_json(mut out, info.program)
+            out.push(",\"cwd\":")
+            push_str_json(mut out, info.cwd)
+            out.push(",\"rows\":")
+            std.text.push_u64(mut out, info.rows.to_u64())
+            out.push(",\"cols\":")
+            std.text.push_u64(mut out, info.cols.to_u64())
+            out.push(",\"alive\":")
+            out.push(if info.alive { "true" } else { "false" })
+            out.push("}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+/// Encode one event line. Events carry no `id`.
+pub fn encode_event(move e: Event) -> str {
+    let out = ""
+    match move e {
+        Event.Replay { session, from_seq, dropped } => {
+            out.push("{\"type\":\"replay\",\"session\":")
+            push_str_json(mut out, session)
+            out.push(",\"from_seq\":")
+            std.text.push_u64(mut out, from_seq)
+            out.push(",\"dropped\":")
+            std.text.push_u64(mut out, dropped)
+            out.push("}")
+        },
+        Event.Output { session, seq, data } => {
+            out.push("{\"type\":\"output\",\"session\":")
+            push_str_json(mut out, session)
+            out.push(",\"seq\":")
+            std.text.push_u64(mut out, seq)
+            out.push(",\"data\":")
+            push_str_json(mut out, encode_data(data.view_of()))
+            out.push("}")
+        },
+        Event.Exited { session, code, signal } => {
+            out.push("{\"type\":\"exited\",\"session\":")
+            push_str_json(mut out, session)
+            out.push(",\"code\":")
+            match code {
+                .Some(value) => std.text.push_u64(mut out, value.to_u64()),
+                .None => out.push("null"),
+            }
+            out.push(",\"signal\":")
+            match signal {
+                .Some(value) => std.text.push_u64(mut out, value.to_u64()),
+                .None => out.push("null"),
+            }
+            out.push("}")
+        },
+    }
+    out
+}
+
+/// Encode a failed response line.
+pub fn encode_error(id: u64, code: str, message: str) -> str {
+    let out = ""
+    out.push("{\"id\":")
+    std.text.push_u64(mut out, id)
+    out.push(",\"ok\":false,\"error\":")
+    push_str_json(mut out, code)
+    out.push(",\"message\":")
+    push_str_json(mut out, message)
+    out.push("}")
+    out
+}
+
+/// The lowercase hexadecimal digit for `v`, which must be below 16.
+priv fn hex_digit(v: u8) -> str {
+    match v {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7",
+        8 => "8", 9 => "9", 10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f",
+    }
+}
+
+/// Append `s` as a JSON string literal, escaping what JSON cannot hold raw.
+priv fn push_str_json(mut out: str, s: str) {
+    out.push("\"")
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '"' {
+            out.push("\\\"")
+            i += 1
+        } else if c == '\\' {
+            out.push("\\\\")
+            i += 1
+        } else if c == '\n' {
+            out.push("\\n")
+            i += 1
+        } else if c == '\r' {
+            out.push("\\r")
+            i += 1
+        } else if c == '\t' {
+            out.push("\\t")
+            i += 1
+        } else if c < 32 {
+            out.push("\\u00")
+            out.push(hex_digit(c / 16))
+            out.push(hex_digit(c % 16))
+            i += 1
+        } else {
+            let step = rune_len(c)
+            out.push(s[i..i + step])
+            i += step
+        }
+    }
+    out.push("\"")
+}
+
+/// The byte length of the UTF-8 sequence that starts with lead byte `c`.
+priv fn rune_len(c: u8) -> u64 {
+    if c < 128 {
+        1
+    } else if c < 224 {
+        2
+    } else if c < 240 {
+        3
+    } else {
+        4
+    }
+}

@@ -1,0 +1,177 @@
+namespace bssh.wire
+
+/// True when a line is rejected as a bad request.
+priv fn rejected(line: str) -> bool {
+    match move decode_request(line) {
+        .Err(code) => code == "bad_request",
+        .Ok(_) => false,
+    }
+}
+
+test "the nine requests decode with their values" {
+    match move decode_request("{\"id\":1,\"type\":\"session.new\",\"program\":\"/usr/bin/fish\",\"args\":[\"-l\"],\"cwd\":\"/tmp\",\"env\":{\"BSSH_T\":\"x\"},\"rows\":24,\"cols\":100}") {
+        .Err(_) => assert false,
+        .Ok(Request.SessionNew { id, program, args, cwd, env, rows, cols }) => {
+            assert id == 1
+            assert program == "/usr/bin/fish"
+            assert args.len() == 1
+            assert args[0] == "-l"
+            assert cwd == "/tmp"
+            assert env.len() == 1
+            assert env[0].0 == "BSSH_T"
+            assert env[0].1 == "x"
+            assert rows == 24
+            assert cols == 100
+        },
+        .Ok(_) => assert false,
+    }
+    match move decode_request("{\"id\":2,\"type\":\"session.input\",\"session\":\"s1\",\"client\":\"c1\",\"seq\":1,\"data\":\"aGVsbG8=\"}") {
+        .Err(_) => assert false,
+        .Ok(Request.SessionInput { id, session, client, seq, data }) => {
+            assert id == 2
+            assert session == "s1"
+            assert client == "c1"
+            assert seq == 1
+            assert data.view_of() == b"hello"
+        },
+        .Ok(_) => assert false,
+    }
+    match move decode_request("{\"id\":3,\"type\":\"session.resize\",\"session\":\"s1\",\"rows\":33,\"cols\":100}") {
+        .Err(_) => assert false,
+        .Ok(Request.SessionResize { id, session, rows, cols }) => {
+            assert id == 3
+            assert session == "s1"
+            assert rows == 33
+            assert cols == 100
+        },
+        .Ok(_) => assert false,
+    }
+    match move decode_request("{\"id\":4,\"type\":\"session.signal\",\"session\":\"s1\",\"signal\":\"INT\"}") {
+        .Err(_) => assert false,
+        .Ok(Request.SessionSignal { id, session, signal }) => {
+            assert id == 4
+            assert session == "s1"
+            let is_int = false
+            match signal { Signal.Int => { is_int = true }, _ => {} }
+            assert is_int
+        },
+        .Ok(_) => assert false,
+    }
+    match move decode_request("{\"id\":5,\"type\":\"session.list\"}") {
+        .Err(_) => assert false,
+        .Ok(Request.SessionList { id }) => assert id == 5,
+        .Ok(_) => assert false,
+    }
+    match move decode_request("{\"id\":6,\"type\":\"session.attach\",\"session\":\"s1\",\"client\":\"c1\",\"since\":0}") {
+        .Err(_) => assert false,
+        .Ok(Request.SessionAttach { id, session, client, since }) => {
+            assert id == 6
+            assert session == "s1"
+            assert client == "c1"
+            assert since == 0
+        },
+        .Ok(_) => assert false,
+    }
+    match move decode_request("{\"id\":7,\"type\":\"session.detach\",\"session\":\"s1\"}") {
+        .Err(_) => assert false,
+        .Ok(Request.SessionDetach { id, session }) => {
+            assert id == 7
+            assert session == "s1"
+        },
+        .Ok(_) => assert false,
+    }
+    match move decode_request("{\"id\":8,\"type\":\"session.close\",\"session\":\"s1\",\"kill\":false}") {
+        .Err(_) => assert false,
+        .Ok(Request.SessionClose { id, session, kill }) => {
+            assert id == 8
+            assert session == "s1"
+            assert !kill
+        },
+        .Ok(_) => assert false,
+    }
+    match move decode_request("{\"id\":9,\"type\":\"server.shutdown\"}") {
+        .Err(_) => assert false,
+        .Ok(Request.ServerShutdown { id }) => assert id == 9,
+        .Ok(_) => assert false,
+    }
+}
+
+test "base64 round-trips arbitrary bytes" {
+    let bytes: Vec<u8> = [0, 10, 27, 255]
+    let text = encode_data(bytes.view_of())
+    let .Some(back) = decode_data(text) else {
+        assert false
+        return
+    }
+    assert back == bytes
+}
+
+test "an unknown type is a bad request" {
+    assert rejected("{\"id\":1,\"type\":\"session.explode\"}")
+}
+
+test "a request without id is a bad request" {
+    assert rejected("{\"type\":\"session.list\"}")
+}
+
+test "an unknown signal name is a bad request" {
+    assert rejected("{\"id\":4,\"type\":\"session.signal\",\"session\":\"s1\",\"signal\":\"STOP\"}")
+}
+
+test "an attach without a client is a bad request" {
+    assert rejected("{\"id\":6,\"type\":\"session.attach\",\"session\":\"s1\",\"client\":\"\"}")
+    assert rejected("{\"id\":6,\"type\":\"session.attach\",\"session\":\"s1\"}")
+}
+
+test "encode_error matches the example line byte for byte" {
+    assert encode_error(7, "unknown_session", "no session s9") == "{\"id\":7,\"ok\":false,\"error\":\"unknown_session\",\"message\":\"no session s9\"}"
+}
+
+test "encode_event of output matches the example line" {
+    let e = Event.Output { session: "s1", seq: 13, data: std.bytes.of_str("hello") }
+    assert encode_event(move e) == "{\"type\":\"output\",\"session\":\"s1\",\"seq\":13,\"data\":\"aGVsbG8=\"}"
+}
+
+test "encode_event of replay and exited matches the example lines" {
+    assert encode_event(Event.Replay { session: "s1", from_seq: 12, dropped: 3 }) == "{\"type\":\"replay\",\"session\":\"s1\",\"from_seq\":12,\"dropped\":3}"
+    assert encode_event(Event.Exited { session: "s1", code: .Some(0), signal: .None }) == "{\"type\":\"exited\",\"session\":\"s1\",\"code\":0,\"signal\":null}"
+    assert encode_event(Event.Exited { session: "s1", code: .None, signal: .Some(15) }) == "{\"type\":\"exited\",\"session\":\"s1\",\"code\":null,\"signal\":15}"
+}
+
+test "a session.new without optional fields takes the defaults" {
+    match move decode_request("{\"id\":10,\"type\":\"session.new\"}") {
+        .Err(_) => assert false,
+        .Ok(Request.SessionNew { id, program, args, cwd, env, rows, cols }) => {
+            assert id == 10
+            assert program == ""
+            assert args.is_empty()
+            assert cwd == ""
+            assert env.is_empty()
+            assert rows == 24
+            assert cols == 80
+        },
+        .Ok(_) => assert false,
+    }
+    match move decode_request("{\"id\":8,\"type\":\"session.close\",\"session\":\"s1\"}") {
+        .Err(_) => assert false,
+        .Ok(Request.SessionClose { id, session, kill }) => {
+            assert id == 8
+            assert session == "s1"
+            assert !kill
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "encode_ok matches the example lines" {
+    assert encode_ok(1, .Some("s1"), .Some(4242), .None, .None) == "{\"id\":1,\"ok\":true,\"session\":\"s1\",\"pid\":4242}"
+    assert encode_ok(3, .None, .None, .None, .None) == "{\"id\":3,\"ok\":true}"
+    assert encode_ok(2, .None, .None, .Some(1), .None) == "{\"id\":2,\"ok\":true,\"applied\":1}"
+    let infos: Vec<bssh.registry.Info> = []
+    infos.push(bssh.registry.Info { id: "s1", pid: 4242, program: "/usr/bin/fish", cwd: "/home/kevin", rows: 24, cols: 80, alive: true })
+    assert encode_ok(5, .None, .None, .None, .Some(infos)) == "{\"id\":5,\"ok\":true,\"sessions\":[{\"id\":\"s1\",\"pid\":4242,\"program\":\"/usr/bin/fish\",\"cwd\":\"/home/kevin\",\"rows\":24,\"cols\":80,\"alive\":true}]}"
+}
+
+test "strings are escaped so the line stays one JSON document" {
+    assert encode_error(7, "unsupported", "bad \"x\"\n\\") == "{\"id\":7,\"ok\":false,\"error\":\"unsupported\",\"message\":\"bad \\\"x\\\"\\n\\\\\"}"
+}
