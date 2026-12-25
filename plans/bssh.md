@@ -773,7 +773,7 @@ keystrokes. The Termux view cards were written after reading the pinned
 - [x] `daemon-client`
 - [x] `termux-emulator-vendor`
 - [x] `termux-view-vendor`
-- [ ] `terminal-activity`
+- [x] `terminal-activity`
 - [ ] `gboard-check`
 - [ ] `readme-android`
 
@@ -953,6 +953,44 @@ Phase 2 decisions:
   - Vendored `TerminalEmulator` keeps upstream `android.util.Base64` for
     OSC 52; that path returns null under JVM tests.
   - The APK grew from 854 KB to 1.67 MB with the view and emulator dexed in.
+- 2026-12-25, `terminal-activity`, commit `da7462f`. RED: `./gradlew
+  --offline :app:testDebugUnitTest` failed with
+  `Unresolved reference 'write'` and the controller, session, connect,
+  updateSize and disconnect symbols missing. GREEN: `BUILD SUCCESSFUL` after
+  a `clean`, 46 JVM tests (38 before, 8 new), APK 1.67 MB. The orchestrator
+  re-ran the offline test and assemble tasks (exit 0, 46 tests) and
+  confirmed `buildConfigField` for `BSSH_HOST` and `BSSH_PORT` (2718). The
+  commit holds `app/build.gradle.kts` (+6), `MainActivity.kt` (+196/-4),
+  `TerminalController.kt` (191) and `TerminalControllerTest.kt` (178).
+
+  Ratified deviations:
+
+  - The controller's primary constructor takes seams (`TerminalOps`,
+    `Screen`, a session factory, an input executor and `onEnd`); a secondary
+    `(DaemonClient, Screen)` keeps the card's call shape, and
+    `DaemonClientOps` adapts the real client.
+  - `connect(rows = 24, cols = 80)` uses the wire defaults; the view resizes
+    afterwards.
+  - `session` and `connected` are read-only extras, and `onEnd` lets the
+    activity attach the view and show `Disconnected`.
+  - `disconnect()` closes the client because it has no `detach` method; the
+    remote shell stays alive.
+  - Input and resize run on one daemon thread, so the UI thread never opens
+    a socket.
+  - Eight controller tests instantiate the vendored `TerminalSession` on the
+    JVM; no Android UI class is touched.
+
+  Risks:
+
+  - The app has not yet run against a device or the live daemon; the
+    orchestrator's emulator run is recorded separately below.
+  - The attach thread feeds the emulator while the UI thread may call
+    `attachSession` or `updateSize`; upstream `TerminalEmulator` is
+    unsynchronized, so the window is small but real.
+  - One input executor with a 10 s read timeout means a stalled socket
+    delays later keystrokes.
+  - `Disconnect` closes the client permanently; phase 5 adds reconnect.
+  - Edge-to-edge and IME behaviour on API 36 is unverified.
 
 ### Card `daemon-client`
 
