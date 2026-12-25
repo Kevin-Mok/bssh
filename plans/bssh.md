@@ -772,7 +772,7 @@ keystrokes. The Termux view cards were written after reading the pinned
 - [x] `android-scaffold`
 - [x] `daemon-client`
 - [x] `termux-emulator-vendor`
-- [ ] `termux-view-vendor`
+- [x] `termux-view-vendor`
 - [ ] `terminal-activity`
 - [ ] `gboard-check`
 - [ ] `readme-android`
@@ -782,8 +782,10 @@ Phase 2 decisions:
 - Package `com.kevinmok.bssh`; Gradle wrapper 8.14.3, AGP 8.11.0, Kotlin
   2.1.20, JDK 17, `compileSdk 36`, `minSdk 26`, `targetSdk 36`. All four are
   already cached on this PC, so builds resolve offline after the first run.
-- No Compose and no AndroidX: the activity uses the framework `Activity` and
-  a framework Material theme. Only the unit-test runner is a dependency.
+- No Compose and no UI AndroidX: the activity uses the framework `Activity`
+  and a framework Material theme. `android.useAndroidX=true` is required for
+  the vendored view's `androidx.annotation` dependency, which carries
+  annotations only. The unit-test runner is the other dependency.
 - The app talks to the daemon over loopback during development:
   `adb reverse tcp:2718 tcp:2718` maps the phone's `127.0.0.1:2718` to the
   PC. Tailscale replaces it in phase 3.
@@ -915,6 +917,42 @@ Phase 2 decisions:
     vendored, so the emulator has no test coverage in this repo yet.
   - The first build resolved `com.android.tools.lint:lint-gradle:31.11.0`
     online; later builds are offline-clean.
+- 2026-12-25, `termux-view-vendor`, commits `2678ae3` (prerequisite) and
+  `333cb14`. RED: `:terminal-view:assembleDebug` reported the project
+  missing; a mid-state RED showed 26 `package org.junit does not exist`
+  errors before the test runner was added. GREEN:
+  `./gradlew --offline :terminal-emulator:testDebugUnitTest
+  :terminal-view:assembleDebug` exited 0 with six emulator tests, and
+  `:app:testDebugUnitTest :app:assembleDebug` stayed green (38 tests, APK
+  1.67 MB). The view and res files are byte-identical to the pinned
+  `v0.118.3` sources; the orchestrator re-diffed `TerminalView.java` and
+  re-ran all four tasks offline (44 tests, exit 0). The stub is gone: no
+  `TEMPORARY`, `JNI`, `System.loadLibrary` or `createSubprocess` remains,
+  and the shim itself uses no base64.
+
+  Ratified deviations:
+
+  - `android.useAndroidX` is now `true`, because AGP 8.11 refuses the
+    mandated `androidx.annotation:1.3.0` while it is false. Phase 2 still
+    means no Compose and no UI AndroidX; the annotation jar carries
+    annotations only.
+  - `:terminal-emulator` gained `testImplementation("junit:junit:4.13.2")`
+    so `SocketSessionTest` runs inside the module that holds the shim.
+  - The shim hands raw UTF-8 bytes to `Sink.sendInput`; the app base64s in
+    `Wire.kt`, so the shim names no base64 class.
+  - Six shim tests instead of four, covering both write paths and the
+    no-sink drop.
+
+  Risks:
+
+  - The view is compiled but never instantiated on the JVM; card
+    `terminal-activity` is its first real run.
+  - `feed` appends on the caller's thread and `TerminalEmulator` is not
+    synchronized, so the app feeds only from the attach callback thread.
+  - `updateSize` before `setSink` silently drops its resize frame.
+  - Vendored `TerminalEmulator` keeps upstream `android.util.Base64` for
+    OSC 52; that path returns null under JVM tests.
+  - The APK grew from 854 KB to 1.67 MB with the view and emulator dexed in.
 
 ### Card `daemon-client`
 
