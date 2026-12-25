@@ -507,7 +507,7 @@ app still gate only on the device token, so this card is setup, not enforcement.
 - [x] `wire-auth`
 - [x] `device-store`
 - [x] `pair-cli`
-- [ ] `daemon-auth`
+- [x] `daemon-auth`
 - [ ] `android-token`
 - [ ] `android-connect`
 - [ ] `readme-auth`
@@ -541,6 +541,12 @@ app still gate only on the device token, so this card is setup, not enforcement.
   `PASS cli.blood 12 tests`, exit 0. Live probe: `build/bssh pair --name pixel9
   --config $T/c.toml` exited 0, printed only the token path, both new files
   mode 600; `pair --name ../x` exited 2; the token never appeared on stderr.
+- `daemon-auth`, 2026-12-25: `f25bc3b`; rerun by the orchestrator:
+  `scripts/check daemon.blood 8` printed `PASS daemon.blood 8 tests`,
+  `scripts/verify-auth` printed its five PASS lines, `scripts/verify-shells`
+  printed its six PASS lines, all exit 0. `scripts/verify-auth` is the plan's
+  text verbatim. Live binds: `192.0.2.1:2718` and `[::1]:2718` were refused
+  with exit 1. The Tailscale bind itself stays unproven until the owner runs it.
 
 ## Final verification
 
