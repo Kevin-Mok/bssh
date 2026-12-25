@@ -506,7 +506,7 @@ app still gate only on the device token, so this card is setup, not enforcement.
 - [x] `pin-setup`
 - [x] `wire-auth`
 - [x] `device-store`
-- [ ] `pair-cli`
+- [x] `pair-cli`
 - [ ] `daemon-auth`
 - [ ] `android-token`
 - [ ] `android-connect`
@@ -537,6 +537,10 @@ app still gate only on the device token, so this card is setup, not enforcement.
   with prefix `bssh-devices` instead of a literal `/tmp` path; same isolation
   and cleanup. `entry_of` trims each line, so a padded line still counts, but
   the token still compares byte-for-byte through `ct_eq`.
+- `pair-cli`, 2026-12-25: `d6b146c`; `scripts/check cli.blood 12` printed
+  `PASS cli.blood 12 tests`, exit 0. Live probe: `build/bssh pair --name pixel9
+  --config $T/c.toml` exited 0, printed only the token path, both new files
+  mode 600; `pair --name ../x` exited 2; the token never appeared on stderr.
 
 ## Final verification
 
