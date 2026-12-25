@@ -126,6 +126,33 @@ class DaemonClientTest {
     }
 
     @Test
+    fun listSendsTheDeviceToken() {
+        StubServer(listOf(listOf("{\"id\":1,\"ok\":true,\"sessions\":[]}"))).use { stub ->
+            DaemonClient("127.0.0.1", stub.port, token = "ab").list()
+            assertEquals(
+                "{\"token\":\"ab\",\"id\":1,\"type\":\"session.list\"}",
+                stub.requests[0],
+            )
+        }
+    }
+
+    @Test
+    fun attachSendsTheDeviceToken() {
+        StubServer(listOf(listOf("{\"id\":1,\"ok\":true}"))).use { stub ->
+            val ended = CountDownLatch(1)
+            DaemonClient("127.0.0.1", stub.port, token = "ab").attach(
+                session = "s1",
+                client = "c1",
+                since = 0,
+                onEvent = {},
+                onEnd = { ended.countDown() },
+            )
+            assertTrue(ended.await(5, TimeUnit.SECONDS))
+            assertTrue(stub.requests[0].startsWith("{\"token\":\"ab\",\"id\":1,"))
+        }
+    }
+
+    @Test
     fun daemonErrorBecomesDaemonException() {
         StubServer(
             listOf(

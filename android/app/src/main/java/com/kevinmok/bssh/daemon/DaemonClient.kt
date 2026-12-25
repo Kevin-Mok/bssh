@@ -19,7 +19,11 @@ class DaemonException(val code: String, message: String) : Exception(message)
  * daemon expects; `attach` keeps its connection open on a background thread
  * until the shell exits, the daemon closes it, or the client is closed.
  */
-class DaemonClient(private val host: String, private val port: Int) : Closeable {
+class DaemonClient(
+    private val host: String,
+    private val port: Int,
+    private val token: String? = null,
+) : Closeable {
 
     private val attachments = ArrayList<Socket>()
 
@@ -92,7 +96,7 @@ class DaemonClient(private val host: String, private val port: Int) : Closeable 
                 val writer = BufferedWriter(
                     OutputStreamWriter(opened.getOutputStream(), StandardCharsets.UTF_8),
                 )
-                writer.write(requestAttach(session, client, since))
+                writer.write(authorized(requestAttach(session, client, since)))
                 writer.write("\n")
                 writer.flush()
 
@@ -140,6 +144,10 @@ class DaemonClient(private val host: String, private val port: Int) : Closeable 
         }
     }
 
+    /** The request line with this device's token as its first field. */
+    private fun authorized(request: String): String =
+        if (token == null) request else "{\"token\":\"$token\"," + request.drop(1)
+
     private fun exchange(request: String): Response {
         val socket = openSocket()
         socket.use {
@@ -147,7 +155,7 @@ class DaemonClient(private val host: String, private val port: Int) : Closeable 
             val writer = BufferedWriter(
                 OutputStreamWriter(it.getOutputStream(), StandardCharsets.UTF_8),
             )
-            writer.write(request)
+            writer.write(authorized(request))
             writer.write("\n")
             writer.flush()
 
