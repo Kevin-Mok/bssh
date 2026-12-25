@@ -156,12 +156,12 @@ pub fn close_kill(move s: Session) -> pty.ExitStatus needs { pty.PtySys, std.os.
 }
 
 /// The seq of the newest kept chunk, or 0 when nothing is kept.
-pub fn last_seq(s: Session) -> u64 {
+priv fn last_seq(s: Session) -> u64 {
     s.last
 }
 
 /// The seq of the oldest kept chunk, or 0 when nothing is kept.
-pub fn first_seq(s: Session) -> u64 {
+priv fn first_seq(s: Session) -> u64 {
     if s.chunks.len() == 0u64 { return 0u64 }
     s.chunks[0u64].seq
 }

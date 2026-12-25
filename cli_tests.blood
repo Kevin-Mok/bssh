@@ -30,7 +30,9 @@ test "new without flags gives empty program, args and env" {
 }
 
 test "list parses" {
-    let .Ok(cmd) = parse("127.0.0.1:2718", ["list"]) else { assert false; return }
+    let parsed = parse("127.0.0.1:2718", ["list"])
+    assert parsed.is_ok()
+    let .Ok(cmd) = parsed else { assert false; return }
     let .List = cmd else { assert false; return }
 }
 

@@ -46,6 +46,9 @@ priv fn send_line(c: Client, line: str) needs { std.sys.Net } fails { std.sys.Io
     }
 }
 
+/// Stands in for a received line that is not valid UTF-8, so a protocol defect fails loudly.
+priv const MALFORMED_LINE: str = "<malformed line>"
+
 /// Take every whole line waiting on the client socket, keeping a partial line.
 priv fn collect(mut c: Client) -> Vec<str> needs { std.sys.Net } {
     let out: Vec<str> = []
@@ -60,7 +63,7 @@ priv fn collect(mut c: Client) -> Vec<str> needs { std.sys.Net } {
         let line = try {
             std.bytes.to_str(c.inbox.view_span(span))?
         } catch {
-            std.Malformed { .. } => "",
+            std.Malformed { .. } => MALFORMED_LINE,
         }
         out.push(line)
         continue(nl + 1)
