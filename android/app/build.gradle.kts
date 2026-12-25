@@ -7,12 +7,18 @@ android {
     namespace = "com.kevinmok.bssh"
     compileSdk = 36
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         applicationId = "com.kevinmok.bssh"
         minSdk = 26
         targetSdk = 36
         versionCode = 1
         versionName = "0.2.0"
+        buildConfigField("String", "BSSH_HOST", "\"127.0.0.1\"")
+        buildConfigField("int", "BSSH_PORT", "2718")
     }
 
     compileOptions {
