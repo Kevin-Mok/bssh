@@ -771,7 +771,7 @@ keystrokes. The Termux view cards were written after reading the pinned
 
 - [x] `android-scaffold`
 - [x] `daemon-client`
-- [ ] `termux-emulator-vendor`
+- [x] `termux-emulator-vendor`
 - [ ] `termux-view-vendor`
 - [ ] `terminal-activity`
 - [ ] `gboard-check`
@@ -890,6 +890,31 @@ Phase 2 decisions:
   - Attach closes its socket after `Exited` and never sends
     `session.detach`; the daemon clears the attachment when the connection
     closes.
+- 2026-12-25, `termux-emulator-vendor`, commit `eb517d4`. RED:
+  `./gradlew --offline :terminal-emulator:assembleDebug` reported
+  `project 'terminal-emulator' not found`. After the vendoring the module
+  still failed with seven errors, all from `TerminalSessionClient` naming
+  `TerminalSession`; GREEN came with an eight-line compile-only stub:
+  `BUILD SUCCESSFUL in 685 ms`, and `:app:assembleDebug` stayed green. A
+  byte comparison against the pinned `v0.118.3` raw files matched all
+  twelve; the orchestrator re-checked `TerminalEmulator.java` (identical),
+  the absent `System.loadLibrary`/`createSubprocess`/`native`, and the
+  offline build (exit 0). The commit holds sixteen files: twelve upstream
+  Java files, the stub, `build.gradle.kts`, `README.md` and the
+  `settings.gradle.kts` include.
+
+  Ratified deviation: upstream `TerminalSessionClient` names
+  `TerminalSession` in seven signatures, so excluding that file left the
+  module uncompilable. The eight-line `class TerminalSession {}` stub
+  unblocks it, and card `termux-view-vendor` replaces the stub with the
+  socket shim. The stub must not survive that card.
+
+  Risks:
+
+  - The module proves compilation only. Its 145 upstream JVM tests are not
+    vendored, so the emulator has no test coverage in this repo yet.
+  - The first build resolved `com.android.tools.lint:lint-gradle:31.11.0`
+    online; later builds are offline-clean.
 
 ### Card `daemon-client`
 
