@@ -52,7 +52,6 @@ Goal: finish BSSH as a Pixel 9 terminal for this PC through verified worker card
 - [README.md](README.md): public surface; update per phase.
 - [docs/gboard-check.md](docs/gboard-check.md): the unrun device checklist.
 - [scripts/verify-shells](scripts/verify-shells), [scripts/check-android](scripts/check-android): the automated gates.
-- [docs/shell-compat.md](docs/shell-compat.md): how the shell proof works.
 
 ## Blockers
 - DC6 Unknown — the Pixel 9 must be attached over adb; none is now.
