@@ -509,7 +509,7 @@ app still gate only on the device token, so this card is setup, not enforcement.
 - [x] `pair-cli`
 - [x] `daemon-auth`
 - [x] `android-token`
-- [ ] `android-connect`
+- [x] `android-connect`
 - [ ] `readme-auth`
 
 ## Evidence
@@ -552,6 +552,10 @@ app still gate only on the device token, so this card is setup, not enforcement.
   0 failures, 0 errors. RED first: `No parameter with name 'token' found`.
   The two new tests read `{"token":"ab","id":1,...}` and the old tests still
   pass the token-free lines.
+- `android-connect`, 2026-12-25: `f5a102c`; the card's Done-check rerun by the
+  orchestrator printed two `BUILD SUCCESSFUL`, `BSSH_HOST = "pc.invalid"`,
+  `BSSH_HOST = "127.0.0.1"` and `1` for `allowBackup="false"`, exit 0. Only the
+  placeholder host appears in the tree.
 
 ## Final verification
 
