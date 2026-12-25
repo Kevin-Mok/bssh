@@ -1,0 +1,214 @@
+namespace bssh.registry
+
+/// One session as the daemon and clients see it.
+pub struct Info { pub id: str, pub pid: u64, pub program: str, pub cwd: str, pub rows: u16, pub cols: u16, pub alive: bool }
+
+/// Sessions kept alive across client connections, keyed by id.
+///
+/// Slots only grow and a removed slot holds `None` forever, so an id always names the same
+/// shell for one daemon run and ids are never reused. `session.Session` is linear, so a slot
+/// holds nothing or exactly one session; `remove` is the only way to take one out.
+pub struct Registry { priv slots: Vec<Option<bssh.session.Session>> }
+
+/// A registry miss, or a session operation the shell refused.
+pub enum Error { UnknownSession { id: str }, Io { message: str } }
+
+/// An empty registry; the first insert gets id `s1`.
+pub fn new() -> Registry {
+    Registry { slots: [] }
+}
+
+/// The id of slot `i`; slots only grow, so ids are never reused.
+priv fn id_of(i: u64) -> str {
+    let id = "s"
+    std.text.push_u64(mut id, i + 1u64)
+    id
+}
+
+/// The slot index for `id`, if that slot exists.
+priv fn slot_index(r: Registry, id: str) -> Option<u64> {
+    for i in 0..r.slots.len() {
+        if id_of(i) == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Move the session in slot `i` out, leaving the slot empty.
+///
+/// The registry forwards calls by id because a linear session cannot be lent mutably from inside
+/// a container; taking it out for the call and putting it back keeps a single owner throughout.
+priv fn take_slot(mut r: Registry, i: u64) -> Option<bssh.session.Session> {
+    std.Vec.take(mut r.slots, i) ?? .None
+}
+
+/// Put a session back into slot `i`.
+///
+/// The slot was emptied by `take_slot` in the same call, so the value replaced here is always
+/// `None`; the replaced value is still consumed because a linear `Option` cannot be dropped.
+priv fn put_slot(mut r: Registry, i: u64, move s: bssh.session.Session) needs { pty.PtySys, std.os.Libc } {
+    let old = std.mem.replace(mut r.slots[i], move .Some(s))
+    let .Some(closed) = old else { return }
+    let _ = bssh.session.close_hup(move closed)
+}
+
+/// Take ownership of `s` and return its new id.
+pub fn insert(mut r: Registry, move s: bssh.session.Session) -> str {
+    r.slots.push(.Some(s))
+    id_of(r.slots.len() - 1u64)
+}
+
+/// True while `id` names a session still held by the registry.
+pub fn has(mut r: Registry, id: str) -> bool {
+    let .Some(i) = slot_index(r, id) else { return false }
+    r.slots[i].is_some()
+}
+
+/// The number of sessions still held.
+pub fn len(r: Registry) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..r.slots.len() {
+        if r.slots[i].is_some() { n += 1u64 }
+    }
+    n
+}
+
+/// Every session still in the registry, oldest first; an exited shell stays listed.
+pub fn list(mut r: Registry) -> Vec<Info> needs { pty.PtySys, std.os.Libc } {
+    let out: Vec<Info> = []
+    for i in 0..r.slots.len() {
+        let slot = take_slot(mut r, i)
+        let .Some(s) = slot else { continue }
+        let alive_now = bssh.session.status(mut s).is_some()
+        let sp = bssh.session.spec(s)
+        let dims = bssh.session.size(s)
+        let info = Info {
+            id: id_of(i)
+            pid: bssh.session.pid(s)
+            program: sp.program.clone()
+            cwd: sp.cwd.clone()
+            rows: dims.0
+            cols: dims.1
+            alive: alive_now
+        }
+        put_slot(mut r, i, move s)
+        out.push(move info)
+    }
+    out
+}
+
+/// Remove `id` from the registry and hand its session to the caller, who must close it.
+pub fn remove(mut r: Registry, id: str) -> Option<bssh.session.Session> {
+    let .Some(i) = slot_index(r, id) else { return .None }
+    take_slot(mut r, i)
+}
+
+/// Write `bytes` to the shell named `id`.
+pub fn write(mut r: Registry, id: str, bytes: [u8]) -> u64 needs { pty.PtySys, std.os.Libc } fails { Error } {
+    let .Some(i) = slot_index(r, id) else { fail Error.UnknownSession { id: id.clone() } }
+    let slot = take_slot(mut r, i)
+    let .Some(s) = slot else { fail Error.UnknownSession { id: id.clone() } }
+    errdefer put_slot(mut r, i, move s)
+    let written = try {
+        bssh.session.write(mut s, bytes)?
+    } catch {
+        bssh.session.Error.Spawn { message, .. } => fail Error.Io { message: message },
+        bssh.session.Error.Io { message } => fail Error.Io { message: message },
+    }
+    put_slot(mut r, i, move s)
+    written
+}
+
+/// Read one chunk of the shell's output into its history and return the byte count.
+pub fn read(mut r: Registry, id: str, timeout_ms: u32) -> u64 needs { pty.PtySys, std.os.Libc } fails { Error } {
+    let .Some(i) = slot_index(r, id) else { fail Error.UnknownSession { id: id.clone() } }
+    let slot = take_slot(mut r, i)
+    let .Some(s) = slot else { fail Error.UnknownSession { id: id.clone() } }
+    errdefer put_slot(mut r, i, move s)
+    let got = try {
+        bssh.session.read(mut s, timeout_ms)?
+    } catch {
+        bssh.session.Error.Spawn { message, .. } => fail Error.Io { message: message },
+        bssh.session.Error.Io { message } => fail Error.Io { message: message },
+    }
+    put_slot(mut r, i, move s)
+    got
+}
+
+/// Apply a new size to the shell named `id`.
+pub fn resize(mut r: Registry, id: str, rows: u16, cols: u16) needs { pty.PtySys, std.os.Libc } fails { Error } {
+    let .Some(i) = slot_index(r, id) else { fail Error.UnknownSession { id: id.clone() } }
+    let slot = take_slot(mut r, i)
+    let .Some(s) = slot else { fail Error.UnknownSession { id: id.clone() } }
+    errdefer put_slot(mut r, i, move s)
+    try {
+        bssh.session.resize(mut s, rows, cols)?
+    } catch {
+        bssh.session.Error.Spawn { message, .. } => fail Error.Io { message: message },
+        bssh.session.Error.Io { message } => fail Error.Io { message: message },
+    }
+    put_slot(mut r, i, move s)
+}
+
+/// Deliver `sig` to the shell named `id`.
+pub fn signal(mut r: Registry, id: str, sig: pty.Signal) needs { pty.PtySys, std.os.Libc } fails { Error } {
+    let .Some(i) = slot_index(r, id) else { fail Error.UnknownSession { id: id.clone() } }
+    let slot = take_slot(mut r, i)
+    let .Some(s) = slot else { fail Error.UnknownSession { id: id.clone() } }
+    errdefer put_slot(mut r, i, move s)
+    try {
+        bssh.session.signal(mut s, sig)?
+    } catch {
+        bssh.session.Error.Spawn { message, .. } => fail Error.Io { message: message },
+        bssh.session.Error.Io { message } => fail Error.Io { message: message },
+    }
+    put_slot(mut r, i, move s)
+}
+
+/// True while the shell named `id` runs; none for an unknown id.
+pub fn alive(mut r: Registry, id: str) -> Option<bool> needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = slot_index(r, id) else { return .None }
+    let slot = take_slot(mut r, i)
+    let .Some(s) = slot else { return .None }
+    let running = bssh.session.status(mut s).is_some()
+    put_slot(mut r, i, move s)
+    .Some(running)
+}
+
+/// The exit status of `id` once it ended; none for an unknown or still-running session.
+pub fn exit_status(mut r: Registry, id: str) -> Option<pty.ExitStatus> needs { pty.PtySys, std.os.Libc } {
+    let .Some(i) = slot_index(r, id) else { return .None }
+    let slot = take_slot(mut r, i)
+    let .Some(s) = slot else { return .None }
+    let status = bssh.session.status(mut s)
+    put_slot(mut r, i, move s)
+    status
+}
+
+/// The seq of the newest kept chunk of `id`; none for an unknown id.
+pub fn last_seq(mut r: Registry, id: str) -> Option<u64> {
+    let .Some(i) = slot_index(r, id) else { return .None }
+    if r.slots[i] is .Some(s) {
+        return .Some(bssh.session.last_seq(s))
+    }
+    .None
+}
+
+/// The kept chunks of `id` newer than `since`; none for an unknown id.
+pub fn replay(mut r: Registry, id: str, since: u64) -> Option<Vec<bssh.session.Chunk>> {
+    let .Some(i) = slot_index(r, id) else { return .None }
+    if r.slots[i] is .Some(s) {
+        return .Some(bssh.session.replay(s, since))
+    }
+    .None
+}
+
+/// Hang up and close every session, consuming the registry.
+///
+/// Not part of the card's function list: a registry that holds linear sessions cannot be
+/// dropped, so this is the only way to end its ownership, and the daemon needs it on shutdown.
+pub fn close_all(move r: Registry) needs { pty.PtySys, std.os.Libc } {
+    for slot in move r.slots {
+        let .Some(s) = slot else { continue }
+        let _ = bssh.session.close_hup(move s)
+    }
+}

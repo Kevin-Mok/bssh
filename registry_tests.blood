@@ -1,0 +1,164 @@
+namespace bssh.registry
+
+/// A launch spec for one test session, always in `/tmp` at 24x80.
+priv fn spec_of(move program: str, move args: Vec<str>) -> bssh.config.LaunchSpec {
+    bssh.config.LaunchSpec { program: program, args: args, cwd: "/tmp", env: [], rows: 24u16, cols: 80u16 }
+}
+
+/// Close a session a test just removed, so no shell leaks.
+priv fn close_if(move s: Option<bssh.session.Session>) needs { pty.PtySys, std.os.Libc } {
+    match move s {
+        .Some(v) => { let _ = bssh.session.close_hup(move v) },
+        .None => {},
+    }
+}
+
+/// Poll the registry until `id` reports not alive, or give up after `timeout_ms`.
+priv fn wait_dead(mut r: Registry, id: str, timeout_ms: u32) -> bool needs { pty.PtySys, std.sys.SleepSys, std.os.Libc } {
+    let waited: u32 = 0u32
+    while waited <= timeout_ms {
+        match alive(mut r, id) {
+            .Some(is_alive) => if !is_alive { return true },
+            .None => return false,
+        }
+        std.sys.SleepSys.usleep(20_000i32)
+        waited += 20u32
+    }
+    false
+}
+
+/// The output kept from `since` on, decoded as text.
+priv fn text_since(mut r: Registry, id: str, since: u64) -> str fails { Error } {
+    let .Some(chunks) = replay(mut r, id, since) else { fail Error.UnknownSession { id: id.clone() } }
+    let out = std.bytes.Bytes.new()
+    for c in chunks { out.push_bytes(c.data.view_of()) }
+    let text = ""
+    text.push(std.text.from_utf8_lossy(out.view_of()))
+    text
+}
+
+/// Read through the registry until `needle` arrives in history, or give up after `timeout_ms`.
+priv fn wait_for(mut r: Registry, id: str, needle: str, timeout_ms: u32) -> str needs { pty.PtySys, std.os.Libc } fails { Error } {
+    let waited: u32 = 0u32
+    loop {
+        let text = text_since(mut r, id, 0u64)?
+        if text.contains(needle) { return text }
+        if waited >= timeout_ms { return text }
+        let _ = read(mut r, id, 100u32)?
+        waited += 100u32
+    }
+}
+
+test "two inserts return s1 then s2" {
+    provide { pty.PtySys, std.os.Libc } {
+        let r = new()
+        errdefer close_all(move r)
+        let a = bssh.session.spawn(spec_of("/bin/sh", ["-c", "exit 0"]))?
+        let ida = insert(mut r, move a)
+        assert ida == "s1"
+        let b = bssh.session.spawn(spec_of("/bin/sh", ["-c", "exit 0"]))?
+        let idb = insert(mut r, move b)
+        assert idb == "s2"
+        assert len(r) == 2u64
+        close_if(remove(mut r, ida))
+        close_if(remove(mut r, idb))
+        close_all(move r)
+    }
+}
+
+test "has of an unknown id is false" {
+    provide { pty.PtySys, std.os.Libc } {
+        let r = new()
+        assert !has(mut r, "s9")
+        assert len(r) == 0u64
+        close_all(move r)
+    }
+}
+
+test "a finished session stays listed as not alive" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SleepSys } {
+        let r = new()
+        errdefer close_all(move r)
+        let s = bssh.session.spawn(spec_of("/bin/sh", ["-c", "exit 0"]))?
+        let id = insert(mut r, move s)
+        assert wait_dead(mut r, id, 4000u32)
+        let infos = list(mut r)
+        assert infos.len() == 1u64
+        assert infos[0u64].id == id
+        assert !infos[0u64].alive
+        close_if(remove(mut r, id))
+        close_all(move r)
+    }
+}
+
+test "list shows shells running side by side" {
+    provide { pty.PtySys, std.os.Libc } {
+        let r = new()
+        errdefer close_all(move r)
+        let sh = bssh.session.spawn(spec_of("/bin/sh", ["-i"]))?
+        let idsh = insert(mut r, move sh)
+        let bash = bssh.session.spawn(spec_of("/bin/bash", ["-i"]))?
+        let idbash = insert(mut r, move bash)
+        let infos = list(mut r)
+        assert infos.len() == 2u64
+        let found_sh = false
+        let found_bash = false
+        for info in infos {
+            if info.id == idsh && info.program == "/bin/sh" { found_sh = true }
+            if info.id == idbash && info.program == "/bin/bash" { found_bash = true }
+        }
+        assert found_sh
+        assert found_bash
+        close_if(remove(mut r, idsh))
+        close_if(remove(mut r, idbash))
+        close_all(move r)
+    }
+}
+
+test "remove returns the session and unlists it" {
+    provide { pty.PtySys, std.os.Libc } {
+        let r = new()
+        errdefer close_all(move r)
+        let a = bssh.session.spawn(spec_of("/bin/sh", ["-c", "exit 0"]))?
+        let ida = insert(mut r, move a)
+        let b = bssh.session.spawn(spec_of("/bin/sh", ["-c", "exit 0"]))?
+        let idb = insert(mut r, move b)
+        let gone = remove(mut r, ida)
+        assert gone.is_some()
+        assert !has(mut r, ida)
+        let infos = list(mut r)
+        assert infos.len() == 1u64
+        assert infos[0u64].id == idb
+        assert len(r) == 1u64
+        close_if(move gone)
+        close_if(remove(mut r, idb))
+        close_all(move r)
+    }
+}
+
+test "write and read reach the shell through the registry" {
+    provide { pty.PtySys, std.os.Libc } {
+        let r = new()
+        errdefer close_all(move r)
+        let s = bssh.session.spawn(spec_of("/bin/sh", ["-i"]))?
+        let id = insert(mut r, move s)
+        let _ = write(mut r, id, b"echo REG\r")?
+        let text = wait_for(mut r, id, "REG", 5000u32)?
+        assert text.contains("REG")
+        assert last_seq(mut r, id).is_some()
+        close_if(remove(mut r, id))
+        close_all(move r)
+    }
+}
+
+test "write to an unknown id fails as unknown" {
+    provide { pty.PtySys, std.os.Libc } {
+        let r = new()
+        match try write(mut r, "s9", b"x") {
+            .Err(Error.UnknownSession { id }) => assert id == "s9"
+            .Err(_) => assert false
+            .Ok(_) => assert false
+        }
+        close_all(move r)
+    }
+}
