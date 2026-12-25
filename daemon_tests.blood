@@ -408,6 +408,71 @@ priv fn case_close(listener: i32, port: u16) -> std.Result<(), std.sys.IoError> 
     outcome
 }
 
+/// Flip the trust flag of the connection on `fd`; false when no such connection is open.
+priv fn set_trusted(mut d: Daemon, fd: i32, value: bool) -> bool {
+    let held = d.conns.remove(fd)
+    let .Some(conn) = held else { return false }
+    conn.trusted = value
+    d.conns.insert(fd, move conn)
+    true
+}
+
+/// The listener so far never saw an untrusted connection, so trust it and send one
+/// `session.new` without a token: the daemon must refuse before any session work.
+priv fn case_untrusted(listener: i32, port: u16) -> std.Result<(), std.sys.IoError> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+    let state = open_case(listener)
+    let d = match state {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let outcome: std.Result<(), std.sys.IoError> = try {
+        let c = client(port)?
+        let tries: u64 = 0u64
+        while d.conns.len() == 0u64 && tries < 1000u64 {
+            let _ = step(mut d, 0u32)?
+            std.sys.SleepSys.usleep(2_000i32)
+            tries += 1u64
+        }
+        assert d.conns.len() > 0u64
+        let server_fd = d.conns.keys_view()[0u64]
+        assert set_trusted(mut d, server_fd, false)
+        send_line(c, new_line(1u64))?
+        let lines = wait_lines(mut d, mut c, 3000u64)?
+        assert lines.len() > 0u64
+        assert lines[0u64].contains("\"error\":\"unauthorized\"")
+        assert lines[0u64].contains("\"device not paired\"")
+        assert bssh.registry.list(mut d.registry).len() == 0u64
+        assert set_trusted(mut d, server_fd, true)
+        close_case(mut d, mut c)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    finish(move d)
+    outcome
+}
+
+test "bind_allowed accepts loopback and Tailscale addresses" {
+    assert bind_allowed(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 2718u16))
+    assert bind_allowed(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([100u8, 64u8, 0u8, 1u8]), 2718u16))
+    assert bind_allowed(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([100u8, 127u8, 255u8, 255u8]), 2718u16))
+}
+
+test "bind_allowed rejects every other address" {
+    assert !bind_allowed(std.sys.SocketAddr.unspecified(1u16))
+    assert !bind_allowed(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 1u8]), 1u16))
+    assert !bind_allowed(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([100u8, 63u8, 0u8, 1u8]), 1u16))
+    assert !bind_allowed(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([100u8, 128u8, 0u8, 1u8]), 1u16))
+    assert !bind_allowed(std.sys.SocketAddr.localhost_v6(1u16))
+}
+
+test "an untrusted connection without a token is refused before any session work" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
+        let (listener, port) = listen_loopback()?
+        case_untrusted(listener, port)?
+    }
+}
+
 test "session.new answers with a session id and a live pid" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.SleepSys } {
         let (listener, port) = listen_loopback()?

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Prove device authorization against a real daemon on loopback.
+# A client bound to 127.0.0.2 is not the daemon's own address, so it counts as remote.
+set -euo pipefail
+case "${1:-}" in
+  -h|--help) echo "usage: scripts/verify-auth   (builds bssh; prints five PASS lines)"; exit 0 ;;
+  "") ;;
+  *) echo "usage: scripts/verify-auth" >&2; exit 2 ;;
+esac
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="${BLOOD_CC:-$PWD/scripts/cc}"
+blood build bssh.main -o build/bssh
+tmp=$(mktemp -d)
+daemon=
+cleanup() {
+  if [ -n "$daemon" ]; then kill "$daemon" 2>/dev/null || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+fail() { echo "FAIL $1" >&2; exit 1; }
+
+port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+config="$tmp/config.toml"
+token_file=$(build/bssh pair --name pixel9 --config "$config")
+[ "$(stat -c %a "$token_file")" = 600 ] || fail "token file mode"
+echo "PASS pair writes a private token file"
+
+build/bssh daemon --config "$config" --listen "127.0.0.1:$port" 2>"$tmp/daemon.log" &
+daemon=$!
+for _ in $(seq 50); do
+  build/bssh --server "127.0.0.1:$port" list >/dev/null 2>&1 && break
+  sleep 0.1
+done
+build/bssh --server "127.0.0.1:$port" list >/dev/null || fail "local caller without a token"
+echo "PASS a local caller needs no token"
+
+ask() { # source address, token file or ""
+  python3 - "$1" "$port" "$2" <<'PY'
+import json, socket, sys
+source, port, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+request = {"id": 5, "type": "session.list"}
+if path:
+    request["token"] = open(path).read().strip()
+s = socket.create_connection(("127.0.0.1", port), 5, (source, 0))
+s.sendall((json.dumps(request) + "\n").encode())
+print(s.makefile().readline().strip())
+PY
+}
+refused='{"id":5,"ok":false,"error":"unauthorized","message":"device not paired"}'
+[ "$(ask 127.0.0.2 "")" = "$refused" ] || fail "remote caller without a token"
+echo "PASS a remote caller without a token is refused"
+[[ "$(ask 127.0.0.2 "$token_file")" == '{"id":5,"ok":true'* ]] || fail "paired remote caller"
+echo "PASS a paired remote caller is accepted"
+: > "$tmp/devices.toml"
+[ "$(ask 127.0.0.2 "$token_file")" = "$refused" ] || fail "revoked device"
+echo "PASS a revoked device is refused"

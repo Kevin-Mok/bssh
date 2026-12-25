@@ -7,12 +7,14 @@ pub struct Options { pub config_path: str, pub listen: str }
 /// below `2^31`, so the two never collide.
 priv const LISTENER: u64 = 9223372036854775808
 
-/// One client connection: unread bytes, unsent lines, and the session it watches.
+/// One client connection: unread bytes, unsent lines, the session it watches, and
+/// whether its peer is this same machine (a local caller needs no token).
 priv struct Conn {
     priv inbox: std.bytes.Bytes
     priv outbox: std.bytes.Bytes
     priv attached: Option<str>
     priv since: u64
+    priv trusted: bool
 }
 
 /// The last `session.input` applied for one `(session, client)` pair.
@@ -108,11 +110,32 @@ priv fn exited_event(id: str, st: pty.ExitStatus) -> bssh.wire.Event {
     }
 }
 
-/// Whether `addr` is the wildcard address BSSH must never bind.
-priv fn is_wildcard(addr: std.sys.SocketAddr) -> bool {
+/// Whether `addr` is a loopback or Tailscale address BSSH may bind.
+priv fn bind_allowed(addr: std.sys.SocketAddr) -> bool {
     match addr {
-        std.sys.SocketAddr.V4 { ip, .. } => ip.bits() == 0u32,
+        std.sys.SocketAddr.V4 { ip, .. } => {
+            let octets = ip.octets()
+            octets[0u64] == 127u8 || (octets[0u64] == 100u8 && octets[1u64] >= 64u8 && octets[1u64] <= 127u8)
+        },
         std.sys.SocketAddr.V6 { .. } => false,
+    }
+}
+
+/// Whether the peer of `fd` is this same machine. The peer equals the socket's own
+/// address for a client on this PC, even when the daemon binds only to Tailscale.
+priv fn same_host(fd: i32) -> bool needs { std.os.Libc } {
+    try {
+        let peer = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+        let peer_len = std.os.SockLen { len: 128u32 }
+        let _ = std.os.Libc.getpeername(fd, mut peer, mut peer_len)?
+        let local = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+        let local_len = std.os.SockLen { len: 128u32 }
+        let _ = std.os.Libc.getsockname(fd, mut local, mut local_len)?
+        let a = std.os.sockaddr_decode(peer, peer_len.len)?
+        let b = std.os.sockaddr_decode(local, local_len.len)?
+        a.with_port(0u16).text() == b.with_port(0u16).text()
+    } catch {
+        std.os.Errno { .. } => false,
     }
 }
 
@@ -186,7 +209,7 @@ priv fn watch(mut d: Daemon, fd: i32, interest: std.sys.Interest) -> bool needs 
 }
 
 /// Accept every pending connection, until the backlog is empty.
-priv fn accept_all(mut d: Daemon) needs { std.sys.Net, std.sys.Poll } {
+priv fn accept_all(mut d: Daemon) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     loop {
         let listener = std.os.from_raw(d.listener)
         let next: Option<std.os.Fd> = try {
@@ -210,6 +233,7 @@ priv fn accept_all(mut d: Daemon) needs { std.sys.Net, std.sys.Poll } {
                         outbox: std.bytes.Bytes.with_capacity(4096)
                         attached: .None
                         since: 0u64
+                        trusted: same_host(fd)
                     })
                 }
             },
@@ -544,6 +568,15 @@ priv fn drain_lines(mut d: Daemon, mut c: Conn) needs { std.sys.Stdio, std.sys.F
                 ""
             },
         }
+        if !c.trusted {
+            let auth = bssh.wire.auth_of(line)
+            let token = auth.token ?? ""
+            let id = auth.id ?? 0u64
+            if !bssh.devices.authorized(bssh.devices.dir_of(d.config_path), token) {
+                push_error(mut c, id, "unauthorized", "device not paired")
+                continue(nl + 1)
+            }
+        }
         match bssh.wire.decode_request(line) {
             .Ok(req) => handle_request(mut d, mut c, move req),
             .Err(code) => push_error(mut c, 0u64, code, "invalid request"),
@@ -559,6 +592,7 @@ priv fn read_conn(mut d: Daemon, fd: i32, mut c: Conn) -> bool needs { std.sys.S
         Step.Moved { n } => {
             let _ = n
             drain_lines(mut d, mut c)
+            if c.inbox.len() > 1048576u64 { return false }
             flush(mut d, fd, mut c)
         },
         Step.Blocked => true,
@@ -689,8 +723,8 @@ pub fn run(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, 
             return 1u8
         },
     }
-    if is_wildcard(addr) {
-        std.sys.Stdio.eprintln("bsshd: refusing to bind the wildcard address")
+    if !bind_allowed(addr) {
+        std.sys.Stdio.eprintln("bsshd: refusing to bind outside loopback or Tailscale")
         return 1u8
     }
     let listener = try {
