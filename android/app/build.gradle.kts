@@ -28,5 +28,6 @@ kotlin {
 }
 
 dependencies {
+    implementation(project(":terminal-view"))
     testImplementation("junit:junit:4.13.2")
 }
