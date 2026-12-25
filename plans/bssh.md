@@ -171,8 +171,8 @@ One worker per card, in this order:
 - [x] `daemon`
 - [x] `cli-client`
 - [x] `shell-compat-verify`
-- [ ] `readme`
-- [ ] `lint-clean`
+- [x] `readme`
+- [x] `lint-clean`
 
 ### Card `project-scaffold`
 
@@ -768,9 +768,9 @@ One worker per card, in this order:
 Phase numbers mark where each item's cards live. Phase 1 is above.
 
 - [x] Record the project scope and shell compatibility requirement.
-- [ ] Build the Blood PTY backend with persistent sessions and configurable
-      shell launch. Phase 1: cards `project-scaffold` to `readme`.
-- [ ] Verify Fish and Bash through the same interface before adding Android
+- [x] Build the Blood PTY backend with persistent sessions and configurable
+      shell launch. Phase 1: cards `project-scaffold` to `lint-clean`.
+- [x] Verify Fish and Bash through the same interface before adding Android
       code. Phase 1: card `shell-compat-verify`.
 - [ ] Build the Android terminal and test Gboard input on the Pixel 9. Phase 2.
 - [ ] Add Tailscale access, device pairing, PIN verification and shutdown
@@ -1032,6 +1032,30 @@ command, result.
   so card `readme` stays unticked and card `lint-clean` fixes them. The
   README already states the size quirk seen live: an exited Bash session
   listed `0x0`.
+- 2026-12-25, `lint-clean`, commit `c31bb57`. RED: `blood lint` exits 1
+  with the seven recorded findings. GREEN: `ok: 0 lint findings`,
+  `lint=0`. The orchestrator re-ran it (exit 0) plus all eight module
+  checks, all PASS, exit 0, and `scripts/verify-shells` (six PASS lines,
+  exit 0). The commit holds `cli_tests.blood` (+4/-1),
+  `daemon_tests.blood` (+5/-1), `registry.blood` (+10/-5) and
+  `session.blood` (+4/-2).
+
+  Changes and one residual deviation:
+
+  - `cli.list parses` asserts `parsed.is_ok()` before any branch.
+  - `registry.len`, `registry.alive` and `registry.last_seq` are `priv`;
+    `session.last_seq` and `session.first_seq` are `priv`; sibling tests
+    share the namespace and still reach them.
+  - `daemon_tests.collect` returns a
+    `MALFORMED_LINE = "<malformed line>"` sentinel instead of `""`.
+  - `registry.last_seq` can no longer call private `session.last_seq` across
+    namespaces, so it reads the newest replayed chunk and returns `0` when
+    history is trimmed empty. Only tests call it.
+  - `registry.len` is now private with no caller; lint accepts it, and card
+    `daemon` may wire or delete it later.
+
+  Phase 1 is complete: every card ticked, the plain `blood lint` gate green,
+  the live smoke and shell checks green, and the README updated with proof.
 - 2026-12-24, `pty-session`, card commit `b0f2873`, perf follow-up
   `7dce426`, plus the package grant `1e99817`. The worker saw RED:
   `FAIL session.blood: no such file`. The orchestrator re-ran the done-check:
