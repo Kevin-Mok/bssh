@@ -1,0 +1,650 @@
+namespace bssh.cli
+
+/// The one-line usage text returned for every parse error.
+pub const USAGE: str = "usage: bssh [--server ADDR:PORT] [--version] <command>\ncommands: daemon, new, list, pid, attach, expect, send, resize, signal, close, shutdown"
+
+/// One parsed client command.
+pub enum Command {
+    Daemon { config_path: str, listen: str }
+    New { program: str, args: Vec<str>, cwd: str, rows: u16, cols: u16, env: Vec<(str, str)> }
+    List
+    Pid { session: str }
+    Attach { session: str, since: u64 }
+    Expect { session: str, text: str, since: u64, timeout_s: u32 }
+    Send { session: str, text: str, newline: bool }
+    Resize { session: str, rows: u16, cols: u16 }
+    Signal { session: str, signal: bssh.wire.Signal }
+    Close { session: str, kill: bool }
+    Shutdown
+}
+
+/// Print one line of text to stdout.
+priv fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) ?? ()
+}
+
+/// Print one line of text to stderr.
+priv fn warn(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// A number as text.
+priv fn num_text(n: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+/// The index of the first subcommand, skipping `--server VALUE` and `--version`.
+priv fn skip_globals(args: Vec<str>) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if !args[i].starts_with("--") {
+            return .Some(i)
+        }
+        if args[i] == "--version" {
+            i += 1u64
+            continue
+        }
+        if args[i] == "--server" {
+            if i + 1u64 >= args.len() {
+                return .None
+            }
+            i += 2u64
+            continue
+        }
+        return .None
+    }
+    .None
+}
+
+/// Whether a leading global flag asks for the client version.
+pub fn has_version(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if !args[i].starts_with("--") {
+            return false
+        }
+        if args[i] == "--version" {
+            return true
+        }
+        if args[i] == "--server" {
+            i += 2u64
+            continue
+        }
+        return false
+    }
+    false
+}
+
+/// The server named by a leading `--server`, else `default`.
+pub fn server_of(default: str, args: [str]) -> str {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if !args[i].starts_with("--") {
+            return default.clone()
+        }
+        if args[i] == "--server" {
+            if i + 1u64 >= args.len() {
+                return default.clone()
+            }
+            return args[i + 1u64].clone()
+        }
+        if args[i] == "--version" {
+            i += 1u64
+            continue
+        }
+        return default.clone()
+    }
+    default.clone()
+}
+
+/// The `bssh` command line: a leading `--version`, then the subcommand.
+pub fn parse(server: str, args: Vec<str>) -> Result<Command, str> {
+    let _ = server
+    let first = skip_globals(args)
+    let .Some(at) = first else { return .Err(USAGE.clone()) }
+    if at >= args.len() {
+        return .Err(USAGE.clone())
+    }
+    let name = args[at].clone()
+    if name == "daemon" {
+        return daemon_of(args, at + 1u64)
+    }
+    if name == "new" {
+        return new_of(args, at + 1u64)
+    }
+    if name == "list" {
+        if at + 1u64 != args.len() {
+            return .Err(USAGE.clone())
+        }
+        return .Ok(Command.List)
+    }
+    if name == "pid" {
+        return pid_of(args, at + 1u64)
+    }
+    if name == "attach" {
+        return attach_of(args, at + 1u64)
+    }
+    if name == "expect" {
+        return expect_of(args, at + 1u64)
+    }
+    if name == "send" {
+        return send_of(args, at + 1u64)
+    }
+    if name == "resize" {
+        return resize_of(args, at + 1u64)
+    }
+    if name == "signal" {
+        return signal_of_args(args, at + 1u64)
+    }
+    if name == "close" {
+        return close_of(args, at + 1u64)
+    }
+    if name == "shutdown" {
+        if at + 1u64 != args.len() {
+            return .Err(USAGE.clone())
+        }
+        return .Ok(Command.Shutdown)
+    }
+    .Err(USAGE.clone())
+}
+
+/// A required value after flag `i`, or none when the command line is short.
+priv fn value_after(args: Vec<str>, i: u64) -> Option<str> {
+    if i + 1u64 >= args.len() {
+        return .None
+    }
+    .Some(args[i + 1u64].clone())
+}
+
+/// The daemon subcommand's config path and listen address.
+priv fn daemon_of(args: Vec<str>, at: u64) -> Result<Command, str> {
+    let config_path = ""
+    let listen = ""
+    let i = at
+    while i < args.len() {
+        if args[i] == "--config" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            config_path = value
+            i += 2u64
+        } else if args[i] == "--listen" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            listen = value
+            i += 2u64
+        } else {
+            return .Err(USAGE.clone())
+        }
+    }
+    .Ok(Command.Daemon { config_path: config_path, listen: listen })
+}
+
+/// The new subcommand's flags; omitted values stay empty so the daemon fills them.
+priv fn new_of(args: Vec<str>, at: u64) -> Result<Command, str> {
+    let program = ""
+    let shell_args: Vec<str> = []
+    let cwd = ""
+    let env: Vec<(str, str)> = []
+    let rows: u16 = 24u16
+    let cols: u16 = 80u16
+    let i = at
+    while i < args.len() {
+        if args[i] == "--shell" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            program = value
+            i += 2u64
+        } else if args[i] == "--arg" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            shell_args.push(value)
+            i += 2u64
+        } else if args[i] == "--cwd" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            cwd = value
+            i += 2u64
+        } else if args[i] == "--rows" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            let n = try {
+                std.num.parse_u16(value)?
+            } catch {
+                std.Malformed { .. } => return .Err(USAGE.clone()),
+                std.Overflow { .. } => return .Err(USAGE.clone()),
+            }
+            rows = n
+            i += 2u64
+        } else if args[i] == "--cols" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            let n = try {
+                std.num.parse_u16(value)?
+            } catch {
+                std.Malformed { .. } => return .Err(USAGE.clone()),
+                std.Overflow { .. } => return .Err(USAGE.clone()),
+            }
+            cols = n
+            i += 2u64
+        } else if args[i] == "--env" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            let eq = try {
+                value.find("=")?
+            } catch {
+                std.NotFound { .. } => return .Err(USAGE.clone()),
+            }
+            let key = ""
+            key.push(value[..eq])
+            let val = ""
+            val.push(value[eq + 1u64..])
+            env.push((key, val))
+            i += 2u64
+        } else {
+            return .Err(USAGE.clone())
+        }
+    }
+    .Ok(Command.New { program: program, args: shell_args, cwd: cwd, rows: rows, cols: cols, env: env })
+}
+
+/// The pid subcommand.
+priv fn pid_of(args: Vec<str>, at: u64) -> Result<Command, str> {
+    if at + 1u64 != args.len() {
+        return .Err(USAGE.clone())
+    }
+    .Ok(Command.Pid { session: args[at].clone() })
+}
+
+/// The attach subcommand and its optional start sequence.
+priv fn attach_of(args: Vec<str>, at: u64) -> Result<Command, str> {
+    if at >= args.len() {
+        return .Err(USAGE.clone())
+    }
+    let session = args[at].clone()
+    let since: u64 = 0u64
+    let i = at + 1u64
+    while i < args.len() {
+        if args[i] == "--since" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            let n = try {
+                std.num.parse_u64(value)?
+            } catch {
+                std.Malformed { .. } => return .Err(USAGE.clone()),
+                std.Overflow { .. } => return .Err(USAGE.clone()),
+            }
+            since = n
+            i += 2u64
+        } else {
+            return .Err(USAGE.clone())
+        }
+    }
+    .Ok(Command.Attach { session: session, since: since })
+}
+
+/// The expect subcommand: text, start sequence and timeout.
+priv fn expect_of(args: Vec<str>, at: u64) -> Result<Command, str> {
+    if at + 1u64 >= args.len() {
+        return .Err(USAGE.clone())
+    }
+    let session = args[at].clone()
+    let text = args[at + 1u64].clone()
+    let since: u64 = 0u64
+    let timeout_s: u32 = 10u32
+    let i = at + 2u64
+    while i < args.len() {
+        if args[i] == "--since" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            let n = try {
+                std.num.parse_u64(value)?
+            } catch {
+                std.Malformed { .. } => return .Err(USAGE.clone()),
+                std.Overflow { .. } => return .Err(USAGE.clone()),
+            }
+            since = n
+            i += 2u64
+        } else if args[i] == "--timeout" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            let n = try {
+                std.num.parse_u32(value)?
+            } catch {
+                std.Malformed { .. } => return .Err(USAGE.clone()),
+                std.Overflow { .. } => return .Err(USAGE.clone()),
+            }
+            timeout_s = n
+            i += 2u64
+        } else {
+            return .Err(USAGE.clone())
+        }
+    }
+    .Ok(Command.Expect { session: session, text: text, since: since, timeout_s: timeout_s })
+}
+
+/// The send subcommand.
+priv fn send_of(args: Vec<str>, at: u64) -> Result<Command, str> {
+    if at + 1u64 >= args.len() {
+        return .Err(USAGE.clone())
+    }
+    let session = args[at].clone()
+    let text = args[at + 1u64].clone()
+    let newline = false
+    let i = at + 2u64
+    while i < args.len() {
+        if args[i] == "--newline" {
+            newline = true
+            i += 1u64
+        } else {
+            return .Err(USAGE.clone())
+        }
+    }
+    .Ok(Command.Send { session: session, text: text, newline: newline })
+}
+
+/// The resize subcommand.
+priv fn resize_of(args: Vec<str>, at: u64) -> Result<Command, str> {
+    if at + 2u64 >= args.len() {
+        return .Err(USAGE.clone())
+    }
+    let session = args[at].clone()
+    let rows = try {
+        std.num.parse_u16(args[at + 1u64].clone())?
+    } catch {
+        std.Malformed { .. } => return .Err(USAGE.clone()),
+        std.Overflow { .. } => return .Err(USAGE.clone()),
+    }
+    let cols = try {
+        std.num.parse_u16(args[at + 2u64].clone())?
+    } catch {
+        std.Malformed { .. } => return .Err(USAGE.clone()),
+        std.Overflow { .. } => return .Err(USAGE.clone()),
+    }
+    if at + 3u64 != args.len() {
+        return .Err(USAGE.clone())
+    }
+    .Ok(Command.Resize { session: session, rows: rows, cols: cols })
+}
+
+/// The wire signal named `name`, or none.
+priv fn signal_of(name: str) -> Option<bssh.wire.Signal> {
+    if name == "INT" { return .Some(bssh.wire.Signal.Int) }
+    if name == "TERM" { return .Some(bssh.wire.Signal.Term) }
+    if name == "HUP" { return .Some(bssh.wire.Signal.Hup) }
+    if name == "QUIT" { return .Some(bssh.wire.Signal.Quit) }
+    if name == "KILL" { return .Some(bssh.wire.Signal.Kill) }
+    .None
+}
+
+/// The signal subcommand.
+priv fn signal_of_args(args: Vec<str>, at: u64) -> Result<Command, str> {
+    if at + 1u64 >= args.len() {
+        return .Err(USAGE.clone())
+    }
+    if at + 2u64 != args.len() {
+        return .Err(USAGE.clone())
+    }
+    let .Some(signal) = signal_of(args[at + 1u64].clone()) else { return .Err(USAGE.clone()) }
+    .Ok(Command.Signal { session: args[at].clone(), signal: signal })
+}
+
+/// The close subcommand.
+priv fn close_of(args: Vec<str>, at: u64) -> Result<Command, str> {
+    if at >= args.len() {
+        return .Err(USAGE.clone())
+    }
+    let kill = false
+    let i = at + 1u64
+    while i < args.len() {
+        if args[i] == "--kill" {
+            kill = true
+            i += 1u64
+        } else {
+            return .Err(USAGE.clone())
+        }
+    }
+    .Ok(Command.Close { session: args[at].clone(), kill: kill })
+}
+
+/// The wire name of `sig`.
+priv fn signal_name(sig: bssh.wire.Signal) -> str {
+    match sig {
+        bssh.wire.Signal.Int => "INT",
+        bssh.wire.Signal.Term => "TERM",
+        bssh.wire.Signal.Hup => "HUP",
+        bssh.wire.Signal.Quit => "QUIT",
+        bssh.wire.Signal.Kill => "KILL",
+    }
+}
+
+/// A `session.new` request line.
+priv fn new_line(program: str, args: [str], cwd: str, rows: u16, cols: u16, env: [(str, str)]) -> str {
+    let line = "{\"id\":1,\"type\":\"session.new\",\"program\":"
+    bssh.attach.push_json_str(mut line, program)
+    line.push(",\"args\":[")
+    let first = true
+    for a in args {
+        if !first { line.push(",") }
+        first = false
+        bssh.attach.push_json_str(mut line, a)
+    }
+    line.push("],\"cwd\":")
+    bssh.attach.push_json_str(mut line, cwd)
+    line.push(",\"env\":{")
+    let first_pair = true
+    for pair in env {
+        if !first_pair { line.push(",") }
+        first_pair = false
+        bssh.attach.push_json_str(mut line, pair.0)
+        line.push(":")
+        bssh.attach.push_json_str(mut line, pair.1)
+    }
+    line.push("},\"rows\":")
+    std.text.push_u64(mut line, rows.to_u64())
+    line.push(",\"cols\":")
+    std.text.push_u64(mut line, cols.to_u64())
+    line.push("}")
+    line
+}
+
+/// The `session.list` request line shared by `list` and `pid`.
+priv fn list_line() -> str {
+    "{\"id\":1,\"type\":\"session.list\"}"
+}
+
+/// Send one request on its own connection and return the response.
+priv fn ask(server: str, line: str) -> Option<bssh.attach.Response> needs { std.sys.Host, std.os.Libc } {
+    let opened = bssh.attach.connect(server)
+    let conn = match opened {
+        .Ok(c) => c,
+        .Err(message) => {
+            warn(message)
+            return .None
+        },
+    }
+    if !bssh.attach.send_line(conn, line) {
+        warn("bssh: cannot send to the daemon")
+        bssh.attach.close(conn)
+        return .None
+    }
+    let answer = bssh.attach.read_line(mut conn, 10000u32)
+    bssh.attach.close(conn)
+    let .Some(text) = answer else {
+        warn("bssh: the daemon did not answer")
+        return .None
+    }
+    let decoded = bssh.attach.response_of(text)
+    let .Some(reply) = decoded else {
+        warn("bssh: invalid response from the daemon")
+        return .None
+    }
+    .Some(reply)
+}
+
+/// Report a refused response and return exit code 1.
+priv fn refused(r: bssh.attach.Response) -> u8 needs { std.sys.Stdio } {
+    let out = "bssh: "
+    if r.error is .Some(code) {
+        out.push(code)
+        out.push(": ")
+    }
+    if r.message is .Some(message) {
+        out.push(message)
+    } else {
+        out.push("the daemon refused the request")
+    }
+    warn(out)
+    1u8
+}
+
+/// Run one no-output request and return its exit code.
+priv fn simple(server: str, line: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let reply = ask(server, line)
+    let .Some(r) = reply else { return 1u8 }
+    if !r.ok {
+        return refused(r)
+    }
+    0u8
+}
+
+/// The default config path from `$BSSH_CONFIG`, else `$HOME/.config/bssh/config.toml`.
+priv fn default_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BSSH_CONFIG") is .Some(value) {
+        return value.clone()
+    }
+    let home = try {
+        std.os.env("HOME")?
+    } catch {
+        std.NotFound { .. } => return "config.toml",
+    }
+    let out = home.clone()
+    out.push("/.config/bssh/config.toml")
+    out
+}
+
+/// The client entry: resolve the server, parse the command and run it.
+pub fn run(server: str, argv: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if has_version(argv) {
+        let line = "bssh "
+        line.push(bssh.VERSION)
+        line.push("\n")
+        say(line)
+        return 0u8
+    }
+    let effective = server_of(server, argv)
+    let parsed = parse(effective, argv)
+    let command = match parsed {
+        .Ok(c) => c,
+        .Err(usage) => {
+            warn(usage)
+            return 2u8
+        },
+    }
+    match command {
+        Command.Daemon { config_path, listen } => {
+            let path = if config_path.is_empty() { default_config_path() } else { config_path }
+            bssh.daemon.run(bssh.daemon.Options { config_path: path, listen: listen })
+        },
+        Command.New { program, args, cwd, rows, cols, env } => {
+            let line = new_line(program, args, cwd, rows, cols, env)
+            let reply = ask(effective, line)
+            let .Some(r) = reply else { return 1u8 }
+            if !r.ok {
+                return refused(r)
+            }
+            let .Some(id) = r.session else {
+                warn("bssh: the daemon did not return a session id")
+                return 1u8
+            }
+            let out = id
+            out.push("\n")
+            say(out)
+            0u8
+        },
+        Command.List => {
+            let reply = ask(effective, list_line())
+            let .Some(r) = reply else { return 1u8 }
+            if !r.ok {
+                return refused(r)
+            }
+            for row in r.sessions {
+                let out = row.id.clone()
+                out.push("\tpid=")
+                std.text.push_u64(mut out, row.pid)
+                out.push("\t")
+                out.push(if row.alive { "alive" } else { "exited" })
+                out.push("\t")
+                out.push(row.program)
+                out.push("\t")
+                out.push(row.cwd)
+                out.push("\t")
+                std.text.push_u64(mut out, row.rows.to_u64())
+                out.push("x")
+                std.text.push_u64(mut out, row.cols.to_u64())
+                out.push("\n")
+                say(out)
+            }
+            0u8
+        },
+        Command.Pid { session } => {
+            let reply = ask(effective, list_line())
+            let .Some(r) = reply else { return 1u8 }
+            if !r.ok {
+                return refused(r)
+            }
+            for row in r.sessions {
+                if row.id == session {
+                    let out = num_text(row.pid)
+                    out.push("\n")
+                    say(out)
+                    return 0u8
+                }
+            }
+            warn("bssh: unknown_session: no session ${session}")
+            1u8
+        },
+        Command.Attach { session, since } => bssh.attach.run(effective, session, since),
+        Command.Expect { session, text, since, timeout_s } => bssh.attach.expect(effective, session, text, since, timeout_s),
+        Command.Send { session, text, newline } => {
+            let data = std.bytes.of_str(text)
+            if newline {
+                data.push_byte('\r')
+            }
+            let line = bssh.attach.input_line(1u64, session, bssh.attach.client_id(), 1u64, data.view_of())
+            let reply = ask(effective, line)
+            let .Some(r) = reply else { return 1u8 }
+            if !r.ok {
+                return refused(r)
+            }
+            let applied = r.applied ?? 1u64
+            let out = "applied="
+            std.text.push_u64(mut out, applied)
+            out.push("\n")
+            say(out)
+            0u8
+        },
+        Command.Resize { session, rows, cols } => {
+            let line = "{\"id\":1,\"type\":\"session.resize\",\"session\":"
+            bssh.attach.push_json_str(mut line, session)
+            line.push(",\"rows\":")
+            std.text.push_u64(mut line, rows.to_u64())
+            line.push(",\"cols\":")
+            std.text.push_u64(mut line, cols.to_u64())
+            line.push("}")
+            simple(effective, line)
+        },
+        Command.Signal { session, signal } => {
+            let line = "{\"id\":1,\"type\":\"session.signal\",\"session\":"
+            bssh.attach.push_json_str(mut line, session)
+            line.push(",\"signal\":")
+            bssh.attach.push_json_str(mut line, signal_name(signal))
+            line.push("}")
+            simple(effective, line)
+        },
+        Command.Close { session, kill } => {
+            let line = "{\"id\":1,\"type\":\"session.close\",\"session\":"
+            bssh.attach.push_json_str(mut line, session)
+            line.push(",\"kill\":")
+            line.push(if kill { "true" } else { "false" })
+            line.push("}")
+            simple(effective, line)
+        },
+        Command.Shutdown => simple(effective, "{\"id\":1,\"type\":\"server.shutdown\"}"),
+    }
+}
+
+/// The position of the client version flag, if any; used by main before dispatch.
+pub fn version_requested(args: [str]) -> bool {
+    has_version(args)
+}

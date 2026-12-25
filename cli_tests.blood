@@ -1,0 +1,91 @@
+namespace bssh.cli
+
+test "new with every flag parses" {
+    let args: Vec<str> = ["new", "--shell", "/usr/bin/bash", "--arg", "-l", "--arg", "-i", "--cwd", "/tmp", "--rows", "40", "--cols", "120", "--env", "A=1", "--env", "B=2"]
+    let .Ok(cmd) = parse("127.0.0.1:2718", args) else { assert false; return }
+    let .New { program, args, cwd, rows, cols, env } = cmd else { assert false; return }
+    assert program == "/usr/bin/bash"
+    assert args.len() == 2
+    assert args[0] == "-l"
+    assert args[1] == "-i"
+    assert cwd == "/tmp"
+    assert rows == 40
+    assert cols == 120
+    assert env.len() == 2
+    assert env[0].0 == "A"
+    assert env[0].1 == "1"
+    assert env[1].0 == "B"
+    assert env[1].1 == "2"
+}
+
+test "new without flags gives empty program, args and env" {
+    let .Ok(cmd) = parse("127.0.0.1:2718", ["new"]) else { assert false; return }
+    let .New { program, args, cwd, rows, cols, env } = cmd else { assert false; return }
+    assert program == ""
+    assert args.is_empty()
+    assert cwd == ""
+    assert env.is_empty()
+    assert rows == 24
+    assert cols == 80
+}
+
+test "list parses" {
+    let .Ok(cmd) = parse("127.0.0.1:2718", ["list"]) else { assert false; return }
+    let .List = cmd else { assert false; return }
+}
+
+test "attach with since parses" {
+    let .Ok(cmd) = parse("127.0.0.1:2718", ["attach", "s1", "--since", "5"]) else { assert false; return }
+    let .Attach { session, since } = cmd else { assert false; return }
+    assert session == "s1"
+    assert since == 5
+}
+
+test "send with newline parses" {
+    let .Ok(cmd) = parse("127.0.0.1:2718", ["send", "s1", "hi", "--newline"]) else { assert false; return }
+    let .Send { session, text, newline } = cmd else { assert false; return }
+    assert session == "s1"
+    assert text == "hi"
+    assert newline
+}
+
+test "expect defaults to since 0 and timeout 10" {
+    let .Ok(cmd) = parse("127.0.0.1:2718", ["expect", "s1", "hi"]) else { assert false; return }
+    let .Expect { session, text, since, timeout_s } = cmd else { assert false; return }
+    assert session == "s1"
+    assert text == "hi"
+    assert since == 0
+    assert timeout_s == 10u32
+}
+
+test "signal with an unknown name is a usage error" {
+    assert parse("127.0.0.1:2718", ["signal", "s9", "STOP"]).is_err()
+}
+
+test "an unknown command is a usage error" {
+    assert parse("127.0.0.1:2718", ["frobnicate"]).is_err()
+}
+
+test "server flag before the subcommand selects that server" {
+    let args: Vec<str> = ["--server", "localhost:2000", "list"]
+    let .Ok(cmd) = parse("127.0.0.1:2718", args) else { assert false; return }
+    let .List = cmd else { assert false; return }
+    assert server_of("127.0.0.1:2718", args) == "localhost:2000"
+}
+
+test "pid, resize, close and shutdown parse" {
+    let .Ok(cmd) = parse("127.0.0.1:2718", ["pid", "s2"]) else { assert false; return }
+    let .Pid { session } = cmd else { assert false; return }
+    assert session == "s2"
+    let .Ok(cmd) = parse("127.0.0.1:2718", ["resize", "s2", "33", "100"]) else { assert false; return }
+    let .Resize { session, rows, cols } = cmd else { assert false; return }
+    assert session == "s2"
+    assert rows == 33
+    assert cols == 100
+    let .Ok(cmd) = parse("127.0.0.1:2718", ["close", "s2", "--kill"]) else { assert false; return }
+    let .Close { session, kill } = cmd else { assert false; return }
+    assert session == "s2"
+    assert kill
+    let .Ok(cmd) = parse("127.0.0.1:2718", ["shutdown"]) else { assert false; return }
+    let .Shutdown = cmd else { assert false; return }
+}

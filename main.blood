@@ -17,37 +17,64 @@ priv fn default_config() -> str needs { std.sys.Env } {
     out
 }
 
+/// The server address from `$BSSH_SERVER`, else the documented loopback address.
+priv fn default_server() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BSSH_SERVER") is .Some(value) {
+        return value.clone()
+    }
+    "127.0.0.1:2718"
+}
+
+/// Whether the binary was invoked as `bsshd`, from argv[0] as the OS reports it.
+priv fn program_is_daemon() -> bool needs { std.sys.Env } {
+    let argv0 = std.os.argv0_bytes()
+    let .Some(bytes) = argv0 else { return false }
+    let name = std.text.from_utf8_lossy(bytes.view_of())
+    name.ends_with("bsshd")
+}
+
+/// The daemon command line: `bsshd [--config PATH] [--listen ADDR:PORT] [--version]`.
+priv fn daemon_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Signals, pty.PtySys } fails { std.sys.IoError } {
+    let config_path = default_config()
+    let listen = ""
+    let show_version = false
+    let usage_error = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--version" {
+            show_version = true
+            i += 1u64
+        } else if args[i] == "--config" && i + 1u64 < args.len() {
+            config_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--listen" && i + 1u64 < args.len() {
+            listen = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            usage_error = true
+            break
+        }
+    }
+    if usage_error {
+        std.sys.Stdio.eprintln("usage: bsshd [--config PATH] [--listen ADDR:PORT] [--version]")
+        2u8
+    } else if show_version {
+        std.sys.Stdio.write_out("bsshd ${VERSION}\n")?
+        0u8
+    } else {
+        bssh.daemon.run(bssh.daemon.Options { config_path: config_path, listen: listen })
+    }
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc, pty.PtySys } {
         let args = std.os.args()
-        let config_path = default_config()
-        let listen = ""
-        let show_version = false
-        let usage_error = false
-        let i: u64 = 0u64
-        while i < args.len() {
-            if args[i] == "--version" {
-                show_version = true
-                i += 1u64
-            } else if args[i] == "--config" && i + 1u64 < args.len() {
-                config_path = args[i + 1u64].clone()
-                i += 2u64
-            } else if args[i] == "--listen" && i + 1u64 < args.len() {
-                listen = args[i + 1u64].clone()
-                i += 2u64
-            } else {
-                usage_error = true
-                break
-            }
-        }
-        if usage_error {
-            std.sys.Stdio.eprintln("usage: bsshd [--config PATH] [--listen ADDR:PORT] [--version]")
-            2u8
-        } else if show_version {
-            std.sys.Stdio.write_out("bsshd ${VERSION}\n")?
-            0u8
+        if program_is_daemon() {
+            daemon_main(args)?
+        } else if args.len() > 0u64 && args[0u64] == "daemon" {
+            daemon_main(args.slice(1u64, args.len()))?
         } else {
-            bssh.daemon.run(bssh.daemon.Options { config_path: config_path, listen: listen })
+            bssh.cli.run(default_server(), args)
         }
     }
 }

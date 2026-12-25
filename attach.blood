@@ -1,0 +1,788 @@
+namespace bssh.attach
+
+/// How one non-blocking socket read ended.
+@derive(Copy)
+priv enum Step { Moved { n: u64 }, Blocked, Ended, Failed }
+
+/// The detach key: Ctrl-\ is never forwarded to the shell.
+priv const DETACH_KEY: u8 = 0x1c
+
+/// Poll tokens for attach: stdin and the daemon socket.
+priv const TOKEN_STDIN: u64 = 0u64
+priv const TOKEN_SOCKET: u64 = 1u64
+
+/// One daemon connection: its socket and the bytes received after its last whole line.
+pub struct Client {
+    priv fd: i32
+    priv inbox: std.bytes.Bytes
+}
+
+/// One session row from a `session.list` response.
+pub struct Row {
+    pub id: str
+    pub pid: u64
+    pub program: str
+    pub cwd: str
+    pub rows: u16
+    pub cols: u16
+    pub alive: bool
+}
+
+/// One `{id, ok, ...}` response line.
+pub struct Response {
+    pub id: u64
+    pub ok: bool
+    pub session: Option<str>
+    pub pid: Option<u64>
+    pub applied: Option<u64>
+    pub error: Option<str>
+    pub message: Option<str>
+    pub sessions: Vec<Row>
+}
+
+/// One daemon event line; `kind` is `replay`, `output` or `exited`.
+pub struct Event {
+    pub kind: str
+    pub seq: u64
+    pub data: Option<Vec<u8>>
+}
+
+/// A command a client asks the daemon to run, keyed by the line it produces.
+priv fn io_text(kind: std.sys.IoKind) -> str {
+    let out = ""
+    out.push(kind.message())
+    out
+}
+
+/// The lowercase hexadecimal digit for a nibble.
+priv fn hex_digit(v: u8) -> str {
+    match v {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7",
+        8 => "8", 9 => "9", 10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f",
+    }
+}
+
+/// Append the 16 lowercase hex digits for `value`; exactly one digit per nibble.
+priv fn push_hex(mut out: str, value: u64) {
+    let shift: u32 = 60u32
+    while shift < 64u32 {
+        let bits = value >> shift
+        out.push(hex_digit((bits & 0xfu64).to_u8()))
+        if shift == 0u32 { break }
+        shift -= 4u32
+    }
+}
+
+/// `a` plus 16 lowercase hex characters from a random source.
+pub fn client_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let out = "a"
+    let random: Option<Vec<u8>> = try {
+        .Some(std.sys.Random.bytes(8u64)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    match move random {
+        .Some(bytes) => {
+            for i in 0..8u64 {
+                let b: u8 = bytes[i]
+                out.push(hex_digit(b / 16u8))
+                out.push(hex_digit(b % 16u8))
+            }
+        },
+        .None => push_hex(mut out, std.sys.Clock.now()),
+    }
+    out
+}
+
+/// The bytes before the first detach key, and whether the key was present.
+pub fn split_detach(bytes: [u8]) -> (u64, bool) {
+    for i in 0..bytes.len() {
+        if bytes[i] == DETACH_KEY {
+            return (i, true)
+        }
+    }
+    (bytes.len(), false)
+}
+
+/// The text of an I/O error kind that just started working again.
+priv fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => Step.Blocked,
+        std.sys.IoKind.Other(code) => if code == std.os.EINTR { Step.Blocked } else { Step.Failed },
+        _ => Step.Failed,
+    }
+}
+
+/// Connect to `server`, blocking until the daemon answers or the OS refuses.
+pub fn connect(server: str) -> Result<Client, str> needs { std.sys.Net } {
+    let addr = try {
+        std.sys.SocketAddr.parse(server)?
+    } catch {
+        std.Malformed { .. } => return .Err("server must be ADDR:PORT"),
+    }
+    let socket = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let text = "cannot connect to "
+            text.push(server)
+            text.push(": ")
+            text.push(io_text(kind))
+            return .Err(text)
+        },
+    }
+    .Ok(Client { fd: std.os.into_raw(move socket), inbox: std.bytes.Bytes.with_capacity(8192) })
+}
+
+/// Close the connection; the daemon keeps the session alive.
+pub fn close(c: Client) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+}
+
+/// Send one protocol line, keeping the socket blocking.
+pub fn send_line(c: Client, line: str) -> bool needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_byte('\n')
+    let socket = std.os.from_raw(c.fd)
+    let sent = loop (at: u64 = 0u64) {
+        if at >= out.len() { break true }
+        let put: Option<u64> = try {
+            .Some(std.sys.Net.send_from(socket, out, at)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match put {
+            .Some(n) => {
+                if n == 0u64 { break false }
+                continue(at + n)
+            },
+            .None => break false,
+        }
+    }
+    let _ = std.os.into_raw(move socket)
+    sent
+}
+
+/// Read whatever the socket has ready into the inbox; false when it is closed or broken.
+pub fn pump(mut c: Client) -> bool needs { std.sys.Net } {
+    let socket = std.os.from_raw(c.fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(socket, mut c.inbox, 65536u64)?
+        if n == 0u64 { Step.Ended } else { Step.Moved { n: n } }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move socket)
+    match got {
+        Step.Failed => false,
+        Step.Ended => false,
+        _ => true,
+    }
+}
+
+/// The first whole line waiting in the inbox, keeping the rest and any partial line.
+pub fn next_line(mut c: Client) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let n = c.inbox.len()
+        let nl = std.bytes.find_byte(c.inbox, 0u64, n, '\n')
+        if nl == n {
+            return .None
+        }
+        let span = std.bytes.Span { off: 0u32, len: nl.to_u32() }
+        let line = try {
+            std.bytes.to_str(c.inbox.view_span(span))?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bssh: dropping a response line that is not UTF-8")
+                ""
+            },
+        }
+        c.inbox.consume(nl + 1u64)
+        if !line.is_empty() {
+            return .Some(line)
+        }
+    }
+    .None
+}
+
+/// Take every whole line waiting in the inbox, keeping a partial line.
+pub fn take_lines(mut c: Client) -> Vec<str> needs { std.sys.Stdio } {
+    let out: Vec<str> = []
+    loop {
+        let next = next_line(mut c)
+        let .Some(line) = next else { break }
+        out.push(line)
+    }
+    out
+}
+
+/// Wait for `fd` to be readable, at most `timeout_ms`.
+priv fn wait_readable(fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let watched = try {
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: TOKEN_SOCKET }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !watched {
+        std.sys.Poll.close(mut poll) ?? ()
+        return false
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let got = try {
+        std.sys.Poll.wait(mut poll, mut ready, .Some(timeout_ms * 1_000_000u64))?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    got > 0u64
+}
+
+/// The next whole line, or nothing when `timeout_ms` runs out or the socket closes.
+pub fn read_line(mut c: Client, timeout_ms: u32) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    loop {
+        if next_line(mut c) is .Some(line) {
+            return .Some(line)
+        }
+        let elapsed = timer.elapsed_ms()
+        let limit = timeout_ms.to_u64()
+        if elapsed >= limit {
+            return .None
+        }
+        if !wait_readable(c.fd, limit - elapsed) {
+            return .None
+        }
+        if !pump(mut c) {
+            return .None
+        }
+    }
+}
+
+/// Decode one response line; none when the line is an event or not JSON.
+pub fn response_of(line: str) -> Option<Response> {
+    try {
+        .Some(parse_response(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Decode one session row.
+priv fn row_of(c: std.json.Cursor) -> Row fails { std.json.Bad } {
+    Row {
+        id: c.opt_str("id")? ?? ""
+        pid: c.opt_u64("pid")? ?? 0u64
+        program: c.opt_str("program")? ?? ""
+        cwd: c.opt_str("cwd")? ?? ""
+        rows: (c.opt_u64("rows")? ?? 0u64).to_u16()
+        cols: (c.opt_u64("cols")? ?? 0u64).to_u16()
+        alive: c.opt_bool("alive")? ?? false
+    }
+}
+
+/// Decode one response object.
+priv fn parse_response(line: str) -> Response fails { std.json.Bad } {
+    let encoded = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(encoded.view_of())
+    let sessions: Vec<Row> = []
+    let listed = root.opt_field("sessions")?
+    if listed is .Some(arr) {
+        let items = arr
+        loop {
+            let next = items.next_elem()?
+            let .Some(row) = next else { break }
+            sessions.push(row_of(row)?)
+        }
+    }
+    Response {
+        id: root.opt_u64("id")? ?? 0u64
+        ok: root.opt_bool("ok")? ?? false
+        session: root.opt_str("session")?
+        pid: root.opt_u64("pid")?
+        applied: root.opt_u64("applied")?
+        error: root.opt_str("error")?
+        message: root.opt_str("message")?
+        sessions: sessions
+    }
+}
+
+/// Decode one event line; none when the line is a response or not JSON.
+pub fn event_of(line: str) -> Option<Event> {
+    try {
+        .Some(parse_event(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Decode the `type`, `seq` and `data` fields of an event.
+priv fn parse_event(line: str) -> Event fails { std.json.Bad } {
+    let encoded = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(encoded.view_of())
+    let kind = root.opt_str("type")? ?? ""
+    if kind.is_empty() {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "type", found: std.json.Token.Missing }
+    }
+    let seq = root.opt_u64("seq")? ?? 0u64
+    let data = root.opt_str("data")? ?? ""
+    Event { kind: kind, seq: seq, data: bssh.wire.decode_data(data) }
+}
+
+/// JSON string literal for `s`.
+pub fn json_str(s: str) -> str {
+    let out = ""
+    push_json_str(mut out, s)
+    out
+}
+
+/// Append `s` as a JSON string literal.
+pub fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '"' {
+            out.push("\\\"")
+            i += 1
+        } else if c == '\\' {
+            out.push("\\\\")
+            i += 1
+        } else if c == '\n' {
+            out.push("\\n")
+            i += 1
+        } else if c == '\r' {
+            out.push("\\r")
+            i += 1
+        } else if c == '\t' {
+            out.push("\\t")
+            i += 1
+        } else if c < 32 {
+            out.push("\\u00")
+            out.push(hex_digit(c / 16))
+            out.push(hex_digit(c % 16))
+            i += 1
+        } else if c < 128 {
+            out.push(s[i..i + 1u64])
+            i += 1
+        } else {
+            let step = rune_len(c)
+            out.push(s[i..i + step])
+            i += step
+        }
+    }
+    out.push("\"")
+}
+
+/// The byte length of the UTF-8 sequence that starts with lead byte `c`.
+priv fn rune_len(c: u8) -> u64 {
+    if c < 128 {
+        1
+    } else if c < 224 {
+        2
+    } else if c < 240 {
+        3
+    } else {
+        4
+    }
+}
+
+/// A `session.input` request line.
+pub fn input_line(id: u64, session: str, client: str, seq: u64, data: [u8]) -> str {
+    let out = "{\"id\":"
+    std.text.push_u64(mut out, id)
+    out.push(",\"type\":\"session.input\",\"session\":")
+    push_json_str(mut out, session)
+    out.push(",\"client\":")
+    push_json_str(mut out, client)
+    out.push(",\"seq\":")
+    std.text.push_u64(mut out, seq)
+    out.push(",\"data\":")
+    push_json_str(mut out, bssh.wire.encode_data(data))
+    out.push("}")
+    out
+}
+
+/// A `session.attach` request line.
+pub fn attach_line(id: u64, session: str, client: str, since: u64) -> str {
+    let out = "{\"id\":"
+    std.text.push_u64(mut out, id)
+    out.push(",\"type\":\"session.attach\",\"session\":")
+    push_json_str(mut out, session)
+    out.push(",\"client\":")
+    push_json_str(mut out, client)
+    out.push(",\"since\":")
+    std.text.push_u64(mut out, since)
+    out.push("}")
+    out
+}
+
+/// A `session.detach` request line.
+pub fn detach_line(id: u64, session: str) -> str {
+    let out = "{\"id\":"
+    std.text.push_u64(mut out, id)
+    out.push(",\"type\":\"session.detach\",\"session\":")
+    push_json_str(mut out, session)
+    out.push("}")
+    out
+}
+
+/// A `session.resize` request line.
+pub fn resize_line(id: u64, session: str, rows: u16, cols: u16) -> str {
+    let out = "{\"id\":"
+    std.text.push_u64(mut out, id)
+    out.push(",\"type\":\"session.resize\",\"session\":")
+    push_json_str(mut out, session)
+    out.push(",\"rows\":")
+    std.text.push_u64(mut out, rows.to_u64())
+    out.push(",\"cols\":")
+    std.text.push_u64(mut out, cols.to_u64())
+    out.push("}")
+    out
+}
+
+/// Write bytes to stdout when it can be written.
+priv fn say(bytes: [u8]) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(bytes) ?? ()
+}
+
+/// Print a message to stderr.
+priv fn warn(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// A message for a failed response line.
+pub fn response_error(line: str) -> str {
+    let out = "bssh: "
+    let .Some(r) = response_of(line) else {
+        out.push("invalid response from the daemon")
+        return out
+    }
+    if r.error is .Some(code) {
+        out.push(code)
+        out.push(": ")
+    }
+    if r.message is .Some(message) {
+        out.push(message)
+    } else {
+        out.push("the daemon refused the request")
+    }
+    out
+}
+
+/// Whether `line` is a successful response.
+pub fn response_ok(line: str) -> bool {
+    let .Some(r) = response_of(line) else { return false }
+    r.ok
+}
+
+/// The value after the last `=` of `text`, or `text` when it has none.
+pub fn after_equals(text: str) -> str {
+    let at = try {
+        text.find("=")?
+    } catch {
+        std.NotFound { .. } => return text.clone()
+    }
+    let out = ""
+    out.push(text[at + 1u64..])
+    out
+}
+
+/// Restore a terminal mode, ignoring an error: used only as a deferred cleanup.
+priv fn restore_tty(mode: std.sys.TtyMode) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    std.sys.Tty.restore(fd, mode) ?? ()
+    let _ = std.os.into_raw(move fd)
+}
+
+/// The terminal size, or 24x80 when there is none.
+priv fn terminal_size() -> (u16, u16) needs { std.sys.Tty } {
+    let stdin = std.os.from_raw(0)
+    let size: Option<std.sys.Winsize> = try {
+        .Some(std.sys.Tty.winsize(stdin)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move stdin)
+    match size {
+        .Some(sz) => (sz.rows, sz.cols),
+        .None => (24u16, 80u16),
+    }
+}
+
+/// The last at most `max` bytes of `text`, cut at a character boundary.
+priv fn tail_of(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let start = text.floor_char_boundary(text.len() - max)
+    let out = ""
+    out.push(text[start..])
+    out
+}
+
+/// Attach the terminal to `session` in raw mode until detach or exit, then restore it.
+/// Attach the terminal to `session` in raw mode until detach or exit, then restore it.
+pub fn run(server: str, session: str, since: u64) -> u8 needs { std.sys.Host, std.os.Libc } {
+    if !std.sys.Stdio.is_tty(0) {
+        warn("bssh: attach needs a terminal")
+        return 1u8
+    }
+    let stdin_fd = std.os.from_raw(0)
+    let attempted: Result<std.sys.TtyMode, std.sys.IoError> = try {
+        .Ok(std.sys.Tty.raw_mode(stdin_fd)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move stdin_fd)
+    let mode = match attempted {
+        .Ok(m) => m,
+        .Err(err) => {
+            warn("bssh: cannot switch the terminal to raw mode: ${io_text(err.kind)}")
+            return 1u8
+        },
+    }
+    defer restore_tty(mode)
+    let (rows, cols) = terminal_size()
+    let client = client_id()
+    let opened = connect(server)
+    let conn = match opened {
+        .Ok(c) => c,
+        .Err(message) => {
+            warn(message)
+            return 1u8
+        },
+    }
+    if !send_line(conn, attach_line(1u64, session, client, since)) {
+        warn("bssh: cannot send to the daemon")
+        close(conn)
+        return 1u8
+    }
+    set_nonblocking(conn.fd)
+    let answer = read_line(mut conn, 5000u32)
+    let .Some(first) = answer else {
+        warn("bssh: the daemon did not answer the attach")
+        close(conn)
+        return 1u8
+    }
+    if !response_ok(first) {
+        warn(response_error(first))
+        close(conn)
+        return 1u8
+    }
+    let _ = send_line(conn, resize_line(2u64, session, rows, cols))
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            warn("bssh: cannot open the readiness queue")
+            close(conn)
+            return 1u8
+        },
+    }
+    let watched = try {
+        std.sys.Poll.register(mut poll, 0i32, std.sys.Token { raw: TOKEN_STDIN }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut poll, conn.fd, std.sys.Token { raw: TOKEN_SOCKET }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !watched {
+        warn("bssh: cannot watch the terminal and the socket")
+        std.sys.Poll.close(mut poll) ?? ()
+        close(conn)
+        return 1u8
+    }
+    let current = conn
+    let exit_code = 0u8
+    let last = since
+    let next_id: u64 = 3u64
+    let seq: u64 = 1u64
+    let lost = false
+    let stopped = false
+    while !stopped {
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+        let failed = try {
+            std.sys.Poll.wait(mut poll, mut ready, .Some(0u64))?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        if failed {
+            exit_code = 1u8
+            break
+        }
+        let busy = false
+        for ev in ready {
+            if ev.token.raw == TOKEN_STDIN {
+                busy = true
+                if ev.hangup || ev.error {
+                    stopped = true
+                } else {
+                    let buf = std.bytes.Bytes.with_capacity(4096)
+                    let got = try {
+                        std.sys.Stdio.read_in(mut buf)?
+                    } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    if got == 0u64 {
+                        stopped = true
+                    } else {
+                        let (before, detach) = split_detach(buf.view_of())
+                        if before > 0u64 {
+                            let head = std.bytes.Bytes.with_capacity(before)
+                            head.push_bytes(buf.view_of()[0..before])
+                            if !send_line(current, input_line(next_id, session, client, seq, head.view_of())) {
+                                lost = true
+                            } else {
+                                next_id += 1u64
+                                seq += 1u64
+                            }
+                        }
+                        if detach {
+                            let _ = send_line(current, detach_line(next_id, session))
+                            stopped = true
+                        }
+                    }
+                }
+            } else if ev.token.raw == TOKEN_SOCKET {
+                busy = true
+                if ev.hangup || ev.error {
+                    lost = true
+                } else if !pump(mut current) {
+                    lost = true
+                } else {
+                    let lines = take_lines(mut current)
+                    for one in lines {
+                        let decoded = event_of(one)
+                        if decoded is .Some(happened) {
+                            if happened.kind == "output" {
+                                if happened.data is .Some(data) {
+                                    say(data.view_of())
+                                }
+                                last = happened.seq
+                            } else if happened.kind == "exited" {
+                                stopped = true
+                            }
+                        } else if !response_ok(one) {
+                            warn(response_error(one))
+                            exit_code = 1u8
+                            stopped = true
+                        }
+                    }
+                }
+            }
+        }
+        if lost && !stopped {
+            std.sys.Poll.deregister(mut poll, current.fd) ?? ()
+            close(current)
+            std.sys.Clock.sleep(std.time.millis(1000i64))
+            let reopened = connect(server)
+            let .Ok(fresh) = reopened else {
+                exit_code = 1u8
+                break
+            }
+            current = fresh
+            set_nonblocking(current.fd)
+            if !send_line(current, attach_line(next_id, session, client, last + 1u64)) {
+                exit_code = 1u8
+                break
+            }
+            next_id += 1u64
+            let rewatched = try {
+                std.sys.Poll.register(mut poll, current.fd, std.sys.Token { raw: TOKEN_SOCKET }, std.sys.Interest.of(.Readable))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !rewatched {
+                exit_code = 1u8
+                break
+            }
+        } else if !busy && !stopped {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+        lost = false
+    }
+    std.sys.Poll.deregister(mut poll, current.fd) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    close(current)
+    exit_code
+}
+
+/// Make the socket non-blocking so attach never stalls on a quiet daemon.
+priv fn set_nonblocking(fd: i32) needs { std.sys.Net } {
+    let socket = std.os.from_raw(fd)
+    std.sys.Net.set_nonblocking(socket, true) ?? ()
+    let _ = std.os.into_raw(move socket)
+}
+
+/// Attach without raw mode and wait for `text` in the output.
+pub fn expect(server: str, session: str, text: str, since: u64, timeout_s: u32) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let client = client_id()
+    let opened = connect(server)
+    let conn = match opened {
+        .Ok(c) => c,
+        .Err(message) => {
+            warn(message)
+            return 1u8
+        },
+    }
+    if !send_line(conn, attach_line(1u64, session, client, since)) {
+        warn("bssh: cannot send to the daemon")
+        close(conn)
+        return 1u8
+    }
+    let seen = std.bytes.Bytes.new()
+    let timer = std.time.Timer.start()
+    let last: u64 = since
+    let outcome = 1u8
+    let done = false
+    while !done {
+        let elapsed = timer.elapsed_ms()
+        let limit = timeout_s.to_u64() * 1000u64
+        if elapsed >= limit {
+            break
+        }
+        let slice = limit - elapsed
+        let wait_ms = if slice > 100u64 { 100u64 } else { slice }
+        let arriving = read_line(mut conn, wait_ms.to_u32())
+        let .Some(one) = arriving else { continue }
+        let decoded = event_of(one)
+        if decoded is .Some(happened) {
+            if happened.kind == "output" {
+                if happened.data is .Some(data) {
+                    seen.push_bytes(data.view_of())
+                    last = happened.seq
+                }
+                let plain = std.text.from_utf8_lossy(seen.view_of())
+                if plain.contains(text) {
+                    let report = "seq="
+                    std.text.push_u64(mut report, last)
+                    report.push("\n")
+                    let payload = std.bytes.of_str(report)
+                    say(payload.view_of())
+                    outcome = 0u8
+                    done = true
+                }
+            } else if happened.kind == "exited" {
+                done = true
+            }
+        } else if !response_ok(one) {
+            warn(response_error(one))
+            done = true
+        }
+    }
+    if outcome != 0u8 {
+        let plain = std.text.from_utf8_lossy(seen.view_of())
+        warn(tail_of(plain, 500u64))
+    }
+    close(conn)
+    outcome
+}

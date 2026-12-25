@@ -1,0 +1,31 @@
+namespace bssh.attach
+
+test "client id is 17 characters and starts with a" {
+    provide { std.sys.Host } {
+        let id = client_id()
+        assert id.len() == 17
+        assert id.starts_with("a")
+        let hex = true
+        for i in 1..id.len() {
+            let c: u8 = id.byte(i)
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+                hex = false
+            }
+        }
+        assert hex
+    }
+}
+
+test "split_detach stops at the detach byte" {
+    let bytes: Vec<u8> = [0x61, 0x1c, 0x62]
+    let (before, hit) = split_detach(bytes)
+    assert before == 1
+    assert hit
+}
+
+test "split_detach keeps bytes when the detach key is absent" {
+    let bytes: Vec<u8> = [0x61, 0x62]
+    let (before, hit) = split_detach(bytes)
+    assert before == 2
+    assert !hit
+}
