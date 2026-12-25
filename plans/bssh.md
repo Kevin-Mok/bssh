@@ -1059,6 +1059,11 @@ Phase 2 decisions:
 
   Phase 2 is complete for every card. Only the on-device Gboard row of the
   build order stays open, and it needs the phone attached.
+- 2026-12-25: a tracked handoff for the context boundary is at
+  `docs/handoffs/2026-12-25-bssh-phase2-close.md`. It carries the launch
+  block, done criteria DC1 to DC8, the two open blockers (the Pixel 9
+  attachment and the licence decision), the resume prompt, and the ordered
+  next actions for phase 3. Keep it current when a phase closes.
 
 ### Card `daemon-client`
 
