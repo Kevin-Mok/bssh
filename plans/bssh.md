@@ -172,6 +172,7 @@ One worker per card, in this order:
 - [x] `cli-client`
 - [x] `shell-compat-verify`
 - [ ] `readme`
+- [ ] `lint-clean`
 
 ### Card `project-scaffold`
 
@@ -724,6 +725,44 @@ One worker per card, in this order:
   is wired by then, so `unwired_export` must be gone.
 - **Commit**: `docs(readme): update the phase 1 client, proof and status`
 
+### Card `lint-clean`
+
+- **Goal**: the phase 1 gate is green. Plain `blood lint` exits 0 with no
+  findings, so no public symbol is dead and no test passes vacuously.
+- **Files**: edit `cli_tests.blood`, `registry.blood`, `session.blood`,
+  `daemon_tests.blood`. Forbidden: all other files.
+- **Contract**: these seven findings exist at commit `f4a1f08`:
+  1. `bssh.cli.list parses` (`lint[conditional_assert]`): every check sits in
+     a branch some run skips. Add at least one assertion that always runs.
+  2. `bssh.registry.alive`, `bssh.registry.last_seq` and `bssh.registry.len`
+     (`lint[unwired_export]`): no production code reaches them. Make them
+     `priv`; the sibling test file shares `namespace bssh.registry`, so its
+     tests still reach them. If a test needs one across namespaces, wire it
+     into production code instead.
+  3. `bssh.session.first_seq` and `bssh.session.last_seq`
+     (`lint[unwired_export]`): the same treatment in `session.blood`.
+  4. `bssh.daemon.collect` at `daemon_tests.blood:63:37`
+     (`lint[empty_catch_swallow]`): the `catch` arm silently returns `""`.
+     Handle the failure explicitly: propagate with `?` when the helper can
+     fail, or return a sentinel the caller asserts on.
+  Change no behaviour. Every existing module check must stay green.
+- **RED then GREEN**: RED: `PATH="$HOME/.blood/bin:$PATH"
+  BLOOD_CC="$PWD/scripts/cc" blood lint` exits 1 with those seven findings.
+  GREEN: the same command exits 0 with no findings.
+- **Done-check**:
+
+  ```bash
+  export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc"
+  blood lint; echo "lint=$?"
+  scripts/check cli.blood 8
+  scripts/check registry.blood 6
+  scripts/check session.blood 6
+  scripts/check daemon.blood 5
+  ```
+
+  Expected: `lint=0` with no findings, then four PASS lines, exit 0.
+- **Commit**: `refactor(lint): make the phase 1 lint gate green`
+
 ## Build order
 
 Phase numbers mark where each item's cards live. Phase 1 is above.
@@ -976,6 +1015,23 @@ command, result.
     time out.
   - `scripts/verify-shells` is the only automated guard for signals and the
     list pid assertion; later cards must keep it green.
+- 2026-12-25, `readme`, commit `f4a1f08`: deliverable PASS, gate FAIL. The
+  worker re-audited with the readme skill and changed only the phase 1
+  parts: `README.md` (+72/-14) and two real PNGs (1600x444, about 50 KB),
+  captured in an isolated `Xvfb :97` with real xterm, a real daemon and a
+  real Fish session. The orchestrator inspected both images: the hero shows
+  `bssh list` and `bssh pid` beside an attached Fish session running `ls`
+  and `cat welcome.txt`; the proof shows `pid=459559` in `bssh list` and
+  `before detach: pid=459559 cwd=/tmp/bssh-demo` followed by
+  `after reattach: pid=459559 cwd=/tmp/bssh-demo`. No host name, token or
+  private path appears. Both asset references resolve (2), `grep -c '^## '`
+  is 11, and `scripts/verify-shells` still prints its six PASS lines. Audit
+  state `update_in_same_change`, now applied. The card's own gate,
+  `blood lint`, exits 1 on seven findings outside its Files list (five
+  `unwired_export`, one `conditional_assert`, one `empty_catch_swallow`),
+  so card `readme` stays unticked and card `lint-clean` fixes them. The
+  README already states the size quirk seen live: an exited Bash session
+  listed `0x0`.
 - 2026-12-24, `pty-session`, card commit `b0f2873`, perf follow-up
   `7dce426`, plus the package grant `1e99817`. The worker saw RED:
   `FAIL session.blood: no such file`. The orchestrator re-ran the done-check:
