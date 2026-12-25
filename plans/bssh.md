@@ -60,6 +60,15 @@ Facts checked on this PC on 2026-12-24:
   (see Worker rules). `clang-19` is at `/usr/bin/clang-19`.
 - `blood test` ends with a summary line such as
   `ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0`.
+  An unchanged test shows `executed=0 cached=1` and still counts as passed.
+  Zero matching tests exit with status 2.
+- Each file starts with `namespace bssh`. The entry is `entry: "bssh.main"`
+  and builds with `blood build bssh.main -o build/bsshd` (confirmed by card
+  `project-scaffold`).
+- A constant needs an explicit type: `pub const VERSION: str = "0.1.0"`.
+  Without the type Blood rejects it with `expected ':', found '='`.
+- `pub fn main` that prints is declared
+  `needs { std.sys.Stdio } fails { std.sys.IoError }`.
 - The first-party Blood package `pty` compiles one C source file, so Blood
   requires an explicit approval: `blood pkg add pty --allow-ffi`. The plan
   depends on PTYs, so this dependency is accepted. It is the only FFI
@@ -133,9 +142,17 @@ Decisions:
 
 ## Phase 1 cards: Blood PTY backend
 
-Run in this order: `project-scaffold`, `shell-config`, `pty-session`,
-`session-registry`, `wire-protocol`, `daemon`, `cli-client`,
-`shell-compat-verify`, `readme`. One worker per card.
+One worker per card, in this order:
+
+- [x] `project-scaffold`
+- [ ] `shell-config`
+- [ ] `pty-session`
+- [ ] `session-registry`
+- [ ] `wire-protocol`
+- [ ] `daemon`
+- [ ] `cli-client`
+- [ ] `shell-compat-verify`
+- [ ] `readme`
 
 ### Card `project-scaffold`
 
@@ -495,10 +512,15 @@ Run in this order: `project-scaffold`, `shell-config`, `pty-session`,
 - **Goal**: `build/bssh` gives a person or a script full control of the
   daemon from the PC, and `bssh attach` feels like a local terminal.
 - **Files**: create `cli.blood`, `cli_tests.blood`, `attach.blood`,
-  `attach_tests.blood`. Forbidden: all other files.
-- **Contract** (namespaces `bssh.cli` and `bssh.attach`). Build the client
-  with `blood build bssh.client_main -o build/bssh`; if Blood needs another
-  entry form, follow the skill and keep the output path.
+  `attach_tests.blood`; edit `main.blood`. Forbidden: all other files.
+- **Contract** (namespaces `bssh.cli` and `bssh.attach`). One binary serves
+  both names, because only the package entry may use FFI. Build with
+  `blood build bssh.main -o build/bssh && cp build/bssh build/bsshd`.
+  `main.blood` dispatches before anything else. When the first argument is
+  `daemon`, or when the program name (`std.os.args()[0]`) ends in `bsshd`,
+  it runs the daemon command line from card `daemon`. Otherwise it calls
+  `cli.run(server, args)` and exits with the returned code. Add
+  `pub fn run(server: str, args: Vec<str>) -> u8` to `cli.blood`.
   Global flags come before the subcommand: `--server ADDR:PORT` (default
   `$BSSH_SERVER`, else `127.0.0.1:2718`), `--version` prints `bssh 0.1.0`.
   Exit codes: 0 success, 1 failure with the daemon's error line on stderr,
@@ -554,10 +576,10 @@ Run in this order: `project-scaffold`, `shell-config`, `pty-session`,
 
   ```bash
   scripts/check cli.blood 8 && scripts/check attach.blood 3
-  export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc"; blood build bssh.client_main -o build/bssh; ./build/bssh --version
+  export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc"; blood build bssh.main -o build/bssh && cp build/bssh build/bsshd; ./build/bssh --version; ./build/bsshd --version
   ```
 
-  Expected two PASS lines, then `bssh 0.1.0`.
+  Expected two PASS lines, then `bssh 0.1.0` and `bsshd 0.1.0`.
 - **Commit**: `feat(cli): add the bssh client with attach, expect and session controls`
 
 ### Card `shell-compat-verify`
@@ -680,7 +702,14 @@ command, result.
   `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)`. A throwaway package
   in `/tmp/opencode/bssh-smoke` ran `blood test` with exit 0 and
   `passed=1 failed=0`. `blood pkg add pty` without a flag refused with
-  `direct dependency 'pty' requires allow_ffi: true`. No card has run yet.
+  `direct dependency 'pty' requires allow_ffi: true`.
+- 2026-12-24, `project-scaffold`, commit `239c6ff`. The worker saw RED:
+  `unbound_name: VERSION (main_tests.blood)`. The orchestrator re-ran the
+  done-check: `scripts/check main.blood 1` printed `PASS main.blood 1 tests`,
+  exit 0; `blood build bssh.main -o build/bsshd` exit 0;
+  `./build/bsshd --version` printed `bsshd 0.1.0`, exit 0. The commit holds
+  six files, all inside the card's scope. `package.lock` pins `pty` 0.1.0
+  at `refs/tags/v0.0.22`, commit `0d07ddcf`.
 
 ## Risks, edge cases and rollback
 
