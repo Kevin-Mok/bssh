@@ -4,4 +4,5 @@ Package {
     toolchain: "0.0.22"
     entry: "bssh.main"
     deps: [Dep { name: "pty", source: .Blood, allow_ffi: true }]
+    ffi: .Some { value: Ffi {} }
 }
