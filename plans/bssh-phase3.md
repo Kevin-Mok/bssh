@@ -503,7 +503,7 @@ app still gate only on the device token, so this card is setup, not enforcement.
 
 ## Progress
 
-- [ ] `pin-setup`
+- [x] `pin-setup`
 - [ ] `wire-auth`
 - [ ] `device-store`
 - [ ] `pair-cli`
@@ -521,6 +521,11 @@ app still gate only on the device token, so this card is setup, not enforcement.
 - Card `pin-setup`, 2026-12-25: added at the owner's request, "simple script to
   ask me for 4 digit on cli". It stores the PIN but enforces nothing yet; the
   daemon and app still gate only on the device token.
+- `pin-setup`, 2026-12-25: `69cba21`; `scripts/verify-pin` printed six PASS
+  lines and `PASS set-pin 6 checks`, exit 0. The worker saw RED first
+  (`FAIL missing scripts/set-pin`). A pty probe with `script -qec` hid typed
+  input after the prompt and wrote the file 0600; `--plain` kept it glyph-free. Note
+  for a later card: a paste that lands before `stty -echo` is echoed once.
 
 ## Final verification
 
