@@ -21,7 +21,7 @@ replace Fish without rebuilding the Android client.
 | Clang 19 through `scripts/cc` | The C compiler Blood drives for its C sources | Finds a working Clang without changing the machine's environment |
 | `scripts/check` | Type-check, lint, then run one file's tests | One deterministic RED-then-GREEN gate per build card |
 | Tailscale (planned, phase 3) | The only network the phone may use | WireGuard supplies the encryption, so BSSH never trusts pre-alpha cryptography |
-| Kotlin and the Termux terminal view (planned, phase 2) | The Android client | Apache-2.0 emulator view, built from source, so the session layer can talk to the daemon |
+| Kotlin and the Termux terminal view | The Android client in `android/` | Apache-2.0 emulator view, built from source, so the session layer can talk to the daemon |
 | i3 and Kitty (planned, phase 4) | Existing desktop windows in the sidebar | Kitty remote control exposes window titles and input; its output is polled, not streamed |
 
 ## How It Works
@@ -35,12 +35,15 @@ Pixel 9 (Kotlin) ── Tailscale ──▶ bsshd (Blood) ──▶ PTY ──�
 The daemon owns every session. A client connection only borrows one, so a
 dropped connection never ends a shell. Input frames carry a client id and a
 sequence number, which lets a reconnect skip input the daemon already ran.
-Phase 1 serves the PC side only, on loopback.
+The PC client and the Android app both reach the daemon on loopback; the app
+uses `adb reverse` until phase 3 replaces it with Tailscale.
 
 ## Status
 
 Phase 1, the Blood PTY backend, is complete: a daemon owns pseudoterminals,
 a PC client drives it, and Fish and Bash both pass the compatibility check.
+Phase 2 adds the Android client, which builds on this machine and renders a
+live daemon session on the cached emulator.
 Every card below has its commit, done-check and evidence in `plans/bssh.md`.
 
 | Card | State |
@@ -54,18 +57,27 @@ Every card below has its commit, done-check and evidence in `plans/bssh.md`.
 | `cli-client` | done |
 | `shell-compat-verify` | done |
 | `readme` | done |
+| `android-scaffold` | done |
+| `daemon-client` | done |
+| `termux-emulator-vendor` | done |
+| `termux-view-vendor` | done |
+| `terminal-activity` | done |
+| `gboard-check` | checklist written; Pixel 9 run pending |
+| `readme-android` | done |
 
 The Fish and Bash evidence is in [docs/shell-compat.md](docs/shell-compat.md).
 
-Later phases: the Android terminal and Gboard checks, Tailscale access with
-pairing and a PIN, the Kitty sidebar with live titles, Mosh-style roaming,
+Later phases: Tailscale access with pairing and a PIN, the Gboard checks on
+the real Pixel 9, the Kitty sidebar with live titles, Mosh-style roaming,
 then interface polish and an APK.
 
 ## Install And Build
 
 Requirements: Linux x86-64, [Blood 0.0.22](https://github.com/anomalyco/blood)
-at `~/.blood/bin`, Clang 19, Git, and Fish or Bash for a session.
-Cross-compiled targets and other platforms are unverified.
+at `~/.blood/bin`, Clang 19, Git, and Fish or Bash for a session. The
+Android client also needs JDK 17 and the Android SDK with platform 36 and
+build-tools 35 or later. Cross-compiled targets and other platforms are
+unverified.
 
 ```bash
 git clone https://github.com/Kevin-Mok/bssh.git && cd bssh
@@ -117,6 +129,36 @@ left while it stays attached on the right; after a Ctrl-\ detach and a new
 attach, the same process and directory remain.
 
 ![The same session after a detach and a fresh attach: bssh list and bssh pid report pid 459559, and the reattached Fish prompt reports the same pid and /tmp/bssh-demo](assets/bssh-reattach-same-pid.png)
+
+## The Android Client
+
+`android/` holds the Kotlin app. It draws the daemon's output in a vendored
+Termux terminal view and sends keystrokes back over the same JSON line
+protocol, so the phone drives the same sessions as the PC client.
+
+![The BSSH app on an Android emulator: the header reads BSSH, session s4 pid=974325, with a DISCONNECT button; the terminal shows the bssh-demo$ prompt, the command printf "BSSH: real daemon, real PTY\n"; ls /tmp/bssh-demo, its output, and the files notes.md and welcome.txt](assets/bssh-android-terminal.png)
+
+Phase 2 reaches the daemon over loopback: `adb reverse tcp:2718 tcp:2718`
+maps the phone's `127.0.0.1:2718` to the PC. Build it with JDK 17 and the
+Android SDK (`compileSdk 36`); the app targets `minSdk 26`. The screenshot
+was captured headless on the cached `Medium_Phone_API_36.1` emulator with a
+Bash session whose prompt is `bssh-demo$ `, so no user or host name appears.
+
+```bash
+scripts/check-android --build      # android/gradlew -p android :app:assembleDebug
+build/bssh daemon &                # the daemon the phone will reach
+scripts/check-android --install    # install the debug APK
+scripts/check-android --reverse    # adb reverse tcp:2718 tcp:2718
+scripts/check-android --launch     # start com.kevinmok.bssh/.MainActivity
+scripts/check-android --capture    # screencap to assets/bssh-android-terminal.png
+```
+
+`scripts/check-android` takes one action per run and needs exactly one
+attached device; `--plain` switches to ASCII output. Gboard behaviour is
+checked by hand on the Pixel 9 with
+[docs/gboard-check.md](docs/gboard-check.md): swipe a word, accept a
+suggestion, correct a committed word and use Ctrl-C. Those device steps are
+still pending.
 
 ## Day-To-Day Use
 
