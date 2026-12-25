@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "BSSH"
 include(":app")
+include(":terminal-emulator")
