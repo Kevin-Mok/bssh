@@ -11,7 +11,12 @@ fail() { echo "FAIL $file: $1"; exit 1; }
 [ -f "$file" ] || fail "no such file"
 [ -f "$tests" ] || fail "no test file $tests"
 blood check || fail "blood check"
-lint=$(blood lint "$file" 2>&1) || { printf '%s\n' "$lint"; fail "blood lint"; }
+lint=$(blood lint "$file" 2>&1) || {
+  # A module is public and tested before a later card wires it into the entry, so allow the
+  # unwired_export rule alone; any other lint finding still fails the check.
+  other=$(printf '%s\n' "$lint" | grep -E '(warning|error) lint\[' | grep -v 'lint\[unwired_export\]')
+  [[ -z $other && $lint == *'lint[unwired_export]'* ]] || { printf '%s\n' "$lint"; fail "blood lint"; }
+}
 out=$(timeout 300 blood test "$tests" 2>&1); rc=$?
 printf '%s\n' "$out" | tail -40
 [ $rc -eq 0 ] || fail "blood test exit $rc"
