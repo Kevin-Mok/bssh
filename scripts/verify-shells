@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# Verify that Fish and Bash behave identically through BSSH.
+#
+# Builds the client, starts a daemon on a free loopback port with its own
+# temporary config, and checks the first three rows of the plan's Verification
+# table for /usr/bin/fish and /usr/bin/bash. It never reads or writes the
+# user's real BSSH config and removes its temporary directory on exit.
+#
+# Exit 0 only after six PASS lines.
+set -uo pipefail
+
+usage() {
+  echo "usage: scripts/verify-shells   (builds build/bssh, then checks fish and bash; exit 0 only on six PASS lines)"
+}
+
+case "${1:-}" in
+  -h | --help) usage; exit 0 ;;
+esac
+[ $# -eq 0 ] || { usage >&2; exit 2; }
+
+cd "$(dirname "$0")/.." || { echo "FAIL cd to the repository root"; exit 2; }
+ROOT=$PWD
+BIN=build/bssh
+SRV=""
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/bssh-verify.XXXXXX") || { echo "FAIL create a temporary directory"; exit 1; }
+ERR=$TMP/stderr
+LOG=$TMP/daemon.log
+CONFIG=$TMP/config.toml
+STEP=startup
+DPID=""
+RESULT=""
+declare -A LASTV=()
+
+# shellcheck disable=SC2329  # invoked through the trap below
+cleanup() {
+  if [ -n "$DPID" ] && kill -0 "$DPID" 2>/dev/null; then
+    kill "$DPID" 2>/dev/null
+    wait "$DPID" 2>/dev/null
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+fail() {
+  echo "FAIL $STEP"
+  if [ -s "$ERR" ]; then
+    echo "--- stderr of the last command ---"
+    sed 's/^/  /' "$ERR"
+  fi
+  exit 1
+}
+
+# A free loopback port: connect to a random candidate and keep the first refusal.
+pick_port() {
+  local p
+  for p in $(shuf -i 20000-60000 -n 200); do
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+write_config() {
+  cat > "$CONFIG" <<EOF
+default_shell = ["$1"]
+listen = "127.0.0.1:$PORT"
+startup_cwd = ""
+term = "xterm-256color"
+
+[env]
+EOF
+}
+
+# Run one bssh command; on a non-zero exit print the step and its stderr.
+run_cmd() {
+  local rc
+  RESULT=$("$BIN" --server "$SRV" "$@" 2>"$ERR")
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    {
+      echo "command failed (exit $rc): $BIN --server $SRV $*"
+      cat "$ERR"
+    } >"$ERR.combined"
+    mv "$ERR.combined" "$ERR"
+    fail
+  fi
+}
+
+send_text() {
+  run_cmd send "$1" "$2" --newline
+}
+
+send_raw() {
+  run_cmd send "$1" "$2"
+}
+
+# Attach after that session's previous seq and wait for TEXT in new output.
+# `--since N` already means "chunks after N", so N is the last seq, not last + 1.
+expect_text() {
+  local session=$1 text=$2 timeout=${3:-10} since
+  since=${LASTV[$session]:-0}
+  run_cmd expect "$session" "$text" --since "$since" --timeout "$timeout"
+  LASTV[$session]=${RESULT#seq=}
+}
+
+step_build() {
+  STEP=build
+  export PATH="$HOME/.blood/bin:$PATH"
+  export BLOOD_CC="${BLOOD_CC:-$ROOT/scripts/cc}"
+  if ! blood build bssh.main -o build/bssh >"$TMP/build.log" 2>&1; then
+    cat "$TMP/build.log" | tail -20 >"$ERR"
+    fail
+  fi
+  cp build/bssh build/bsshd || fail
+}
+
+step_daemon() {
+  STEP=daemon
+  PORT=$(pick_port) || { echo "FAIL no free loopback port" >&2; exit 1; }
+  SRV="127.0.0.1:$PORT"
+  write_config /usr/bin/fish
+  "$BIN" daemon --config "$CONFIG" --listen "$SRV" >"$LOG" 2>&1 &
+  DPID=$!
+  local ready=0
+  for _ in $(seq 1 100); do
+    if "$BIN" --server "$SRV" list >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    kill -0 "$DPID" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [ $ready -ne 1 ]; then
+    cp "$LOG" "$ERR" 2>/dev/null || true
+    fail
+  fi
+}
+
+step_row1() {
+  local a b pa pb
+  STEP=row1-fish
+  write_config /usr/bin/fish
+  run_cmd new
+  a=$RESULT
+  run_cmd pid "$a"
+  pa=$RESULT
+  send_text "$a" "echo SHELL=\$(/usr/bin/ps -o comm= -p $pa)"
+  expect_text "$a" SHELL=fish
+
+  STEP=row1-bash
+  write_config /usr/bin/bash
+  run_cmd new
+  b=$RESULT
+  run_cmd pid "$b"
+  pb=$RESULT
+  send_text "$b" "echo SHELL=\$(/usr/bin/ps -o comm= -p $pb)"
+  expect_text "$b" SHELL=bash
+
+  STEP=row1-fish-survives
+  run_cmd pid "$a"
+  [ "$RESULT" = "$pa" ] || {
+    echo "command failed: pid $a changed from $pa to $RESULT" >"$ERR"
+    fail
+  }
+  send_text "$a" 'echo STILL-ALIVE'
+  expect_text "$a" STILL-ALIVE
+  echo "PASS row1 fish survives default change to bash"
+
+  A=$a
+  B=$b
+  PA=$pa
+  PB=$pb
+}
+
+step_row2() {
+  local shell id
+  for pair in "fish:$A" "bash:$B"; do
+    shell=${pair%%:*}
+    id=${pair#*:}
+
+    STEP="row2-$shell-editor"
+    send_text "$id" 'nano'
+    expect_text "$id" Help
+
+    STEP="row2-$shell-resize"
+    run_cmd resize "$id" 33 100
+    send_raw "$id" $'\x18'
+    sleep 0.3
+    send_text "$id" 'stty size'
+    expect_text "$id" '33 100'
+
+    STEP="row2-$shell-suspend"
+    send_text "$id" 'nano'
+    expect_text "$id" Help
+    send_raw "$id" $'\x14'   # ^T: nano 7.2 needs ^T before ^Z to suspend
+    send_raw "$id" $'\x1a'   # ^Z: SIGTSTP
+    sleep 0.5
+    send_text "$id" 'fg'
+    expect_text "$id" Help
+    send_raw "$id" $'\x18'
+    sleep 0.3
+    send_text "$id" 'echo RESUMED'
+    expect_text "$id" RESUMED
+
+    STEP="row2-$shell-interrupt"
+    send_text "$id" 'sleep 30'
+    sleep 0.3
+    send_raw "$id" $'\x03'
+    send_text "$id" 'echo INTERRUPTED'
+    expect_text "$id" INTERRUPTED 5
+
+    echo "PASS row2 $shell"
+  done
+}
+
+step_row3() {
+  local shell id want
+  for pair in "fish:$A:$PA" "bash:$B:$PB"; do
+    shell=$(echo "$pair" | cut -d: -f1)
+    id=$(echo "$pair" | cut -d: -f2)
+    want=$(echo "$pair" | cut -d: -f3)
+
+    STEP="row3-$shell-cwd"
+    send_text "$id" 'cd /tmp'
+    # shellcheck disable=SC2016  # $(pwd) must run inside the session, not here
+    send_text "$id" 'echo CWD=$(pwd)'
+    expect_text "$id" CWD=/tmp
+
+    STEP="row3-$shell-replay"
+    run_cmd expect "$id" CWD=/tmp --since 0 --timeout 10
+    LASTV[$id]=${RESULT#seq=}
+
+    STEP="row3-$shell-pid"
+    run_cmd pid "$id"
+    [ "$RESULT" = "$want" ] || {
+      echo "command failed: pid $id is $RESULT, expected $want" >"$ERR"
+      fail
+    }
+    run_cmd list
+    if ! printf '%s\n' "$RESULT" | cut -f1,2 | grep -qx "$id	pid=$want"; then
+      echo "command failed: list does not show $id pid=$want" >"$ERR"
+      fail
+    fi
+
+    echo "PASS row3 $shell"
+  done
+}
+
+step_shutdown() {
+  STEP=shutdown
+  run_cmd shutdown
+  local rc
+  wait "$DPID"
+  rc=$?
+  DPID=""
+  [ $rc -eq 0 ] || {
+    echo "command failed: daemon exited $rc, expected 0" >"$ERR"
+    fail
+  }
+  echo "PASS shutdown"
+}
+
+step_build || exit 1
+step_daemon || exit 1
+step_row1 || exit 1
+step_row2 || exit 1
+step_row3 || exit 1
+step_shutdown || exit 1
+exit 0
