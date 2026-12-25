@@ -1,5 +1,7 @@
 # BSSH
 
+![Two terminal windows side by side: bssh list reports session s1 with its pid, and an attached Fish session runs in the same pseudoterminal](assets/bssh-list-attach.png)
+
 A Pixel 9 becomes a real terminal for a Linux desktop over mobile data.
 Anyone who works in a terminal on a desktop but types from a phone should
 care: BSSH keeps Fish or Bash sessions alive on the PC when the phone loses
@@ -37,7 +39,9 @@ Phase 1 serves the PC side only, on loopback.
 
 ## Status
 
-Phase 1 is the Blood PTY backend. Verified cards are in the tracked plan.
+Phase 1, the Blood PTY backend, is complete: a daemon owns pseudoterminals,
+a PC client drives it, and Fish and Bash both pass the compatibility check.
+Every card below has its commit, done-check and evidence in `plans/bssh.md`.
 
 | Card | State |
 | --- | --- |
@@ -46,10 +50,12 @@ Phase 1 is the Blood PTY backend. Verified cards are in the tracked plan.
 | `pty-session` | done |
 | `session-registry` | done |
 | `wire-protocol` | done |
-| `daemon` | in progress |
-| `cli-client` | next |
-| `shell-compat-verify` | pending |
-| `readme` | pending |
+| `daemon` | done |
+| `cli-client` | done |
+| `shell-compat-verify` | done |
+| `readme` | done |
+
+The Fish and Bash evidence is in [docs/shell-compat.md](docs/shell-compat.md).
 
 Later phases: the Android terminal and Gboard checks, Tailscale access with
 pairing and a PIN, the Kitty sidebar with live titles, Mosh-style roaming,
@@ -58,22 +64,73 @@ then interface polish and an APK.
 ## Install And Build
 
 Requirements: Linux x86-64, [Blood 0.0.22](https://github.com/anomalyco/blood)
-at `~/.blood/bin`, Clang 19, and Git. Cross-compiled targets and other
-platforms are unverified.
+at `~/.blood/bin`, Clang 19, Git, and Fish or Bash for a session.
+Cross-compiled targets and other platforms are unverified.
 
 ```bash
 git clone https://github.com/Kevin-Mok/bssh.git && cd bssh
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc"
-blood build bssh.main -o build/bsshd
+blood build bssh.main -o build/bssh
+cp build/bssh build/bsshd
+./build/bssh --version
 ./build/bsshd --version
 ```
 
-`--version` prints `bsshd 0.1.0`. The daemon's `--config` and `--listen`
-flags arrive with the `daemon` card; there are no other flags today.
+Both versions print `0.1.0`, and the same binary serves both roles: invoked
+as `bsshd` (or with a leading `daemon` argument) it runs the server, otherwise
+it is the PC client.
+
+## The PC Client
+
+`build/bssh` controls the daemon. Global flags come before the subcommand:
+
+| Global flag | Meaning |
+| --- | --- |
+| `--server ADDR:PORT` | Daemon address. Defaults to `$BSSH_SERVER`, else `127.0.0.1:2718`. |
+| `--version` | Prints `bssh 0.1.0` and exits 0. |
+
+Then exactly one command:
+
+| Command | What it does | Prints on success |
+| --- | --- | --- |
+| `daemon [--config PATH] [--listen ADDR:PORT]` | Runs the server in the foreground. `--config` defaults to `$BSSH_CONFIG`, else `~/.config/bssh/config.toml`; `--listen` overrides the config value. | log lines on stderr |
+| `new [--shell PROGRAM] [--arg ARG]... [--cwd DIR] [--rows R] [--cols C] [--env K=V]...` | Starts a session. A repeated `--arg` builds the argv; omitted flags fall back to the config shell and defaults. | the session id |
+| `list` | Lists every session, live or exited. | one tab-separated row: id, `pid=`, `alive` or `exited`, program, cwd, `ROWSxCOLS` |
+| `pid ID` | Prints the pid of session `ID`. | the pid |
+| `attach ID [--since N]` | Puts the terminal in raw mode and attaches. Ctrl-\ detaches and leaves the session running; `--since` skips output chunks up to `N`. A lost connection retries every second from the last received chunk. | the session's output |
+| `expect ID TEXT [--since N] [--timeout SECS]` | Attaches without raw mode and succeeds when `TEXT` appears after `--since` (default 0). The timeout defaults to 10 seconds. | `seq=<last output seq>` |
+| `send ID TEXT [--newline]` | Writes `TEXT` to the session; `--newline` appends `\r`. | `applied=<seq>` |
+| `resize ID ROWS COLS` | Resizes the pseudoterminal. | nothing |
+| `signal ID INT\|TERM\|HUP\|QUIT\|KILL` | Sends that signal to the session. | nothing |
+| `close ID [--kill]` | Closes the session: hang up by default, kill with `--kill`. | nothing |
+| `shutdown` | Hangs up every session and stops the daemon. | nothing |
+
+Exit codes are 0 for success, 1 for a failure (with the daemon's error on
+stderr) and 2 for a usage error. `bssh --help`, like any unrecognised command
+line, prints the one-line usage and exits 2; there is no per-subcommand help.
+On an `expect` timeout the client exits 1 and prints the last 500 decoded
+characters to stderr.
+
+Sessions belong to the daemon, not to the connection that created them. The
+image below is one session listed and driven from a fresh connection on the
+left while it stays attached on the right; after a Ctrl-\ detach and a new
+attach, the same process and directory remain.
+
+![The same session after a detach and a fresh attach: bssh list and bssh pid report pid 459559, and the reattached Fish prompt reports the same pid and /tmp/bssh-demo](assets/bssh-reattach-same-pid.png)
 
 ## Day-To-Day Use
 
-Work happens one card at a time, each gated by its own tests:
+A daemon, a new Fish session and an attach:
+
+```bash
+build/bssh daemon &
+build/bssh new            # prints the session id, for example s1
+build/bssh attach s1      # Ctrl-\ detaches; the shell keeps running
+build/bssh list           # the same id, pid and directory appear again
+build/bssh shutdown
+```
+
+Build work happens one card at a time, each gated by its own tests:
 
 ```bash
 scripts/check wire.blood 8
@@ -84,9 +141,10 @@ scripts/check registry.blood 6
 runs its sibling `_tests.blood`, and exits 0 only when at least `MIN_TESTS`
 pass. It documents its own usage with `scripts/check --help`.
 
-The PC client, `bssh new / list / attach / expect / send / resize / signal /
-close / shutdown`, lands with the `cli-client` card; this section is updated
-when it does.
+The whole protocol is exercised end to end by `scripts/verify-shells`, which
+starts its own daemon and temporary config, drives real Fish and Bash sessions
+and prints six PASS lines. How it works, the expected output and the manual
+check are in [docs/shell-compat.md](docs/shell-compat.md).
 
 ## Configuration
 
