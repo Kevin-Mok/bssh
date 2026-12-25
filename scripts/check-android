@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Phone helper for the Gboard check: build, install, adb reverse, launch,
+# capture. Every device step needs the Pixel 9 attached over adb.
+#
+# Exit codes: 0 success, 1 a command failed, 2 usage or no single device.
+# See docs/gboard-check.md for the manual Gboard steps.
+# shellcheck disable=SC2329  # helpers are called indirectly or passed to run_step
+set -uo pipefail
+
+plain="${CLI_PLAIN:-}"
+
+usage() {
+  cat <<'EOF'
+usage: scripts/check-android --help|--build|--install|--reverse|--launch|--capture [--plain]
+
+  --build    ./gradlew -p android :app:assembleDebug
+  --install  install the debug APK on the one attached device (ask user)
+  --reverse  adb reverse tcp:2718 tcp:2718, phone 127.0.0.1:2718 to the PC (ask user)
+  --launch   start com.kevinmok.bssh/.MainActivity (ask user)
+  --capture  write assets/bssh-android-terminal.png from the device screen (ask user)
+  --help     this text
+  --plain    ASCII output instead of emoji (also CLI_PLAIN=1)
+
+Needs adb from the Android SDK. Exactly one device must be attached; zero or
+more than one exits 2. Attach the Pixel 9 over adb first.
+EOF
+}
+
+say() {
+  if [ -n "$plain" ]; then echo "$*"; else echo "✅ $*"; fi
+}
+
+warn() {
+  if [ -n "$plain" ]; then echo "ASK USER $*" >&2; else echo "⚠️  ASK USER $*" >&2; fi
+}
+
+fail() {
+  local message=$1 code=${2:-1}
+  if [ -n "$plain" ]; then echo "FAIL $message" >&2; else echo "❌ FAIL $message" >&2; fi
+  exit "$code"
+}
+
+step() {
+  if [ -n "$plain" ]; then echo "==> $*"; else echo "🔧 $*"; fi
+}
+
+cd "$(dirname "$0")/.." || { echo "FAIL cd to the repository root" >&2; exit 2; }
+ROOT=$PWD
+APK=android/app/build/outputs/apk/debug/app-debug.apk
+PNG=assets/bssh-android-terminal.png
+ACTIVITY=com.kevinmok.bssh/.MainActivity
+action=""
+
+for arg in "$@"; do
+  case "$arg" in
+    -h | --help)
+      [ -z "$action" ] || { usage >&2; exit 2; }
+      action=help
+      ;;
+    --build | --install | --reverse | --launch | --capture)
+      [ -z "$action" ] || { usage >&2; exit 2; }
+      action=${arg#--}
+      ;;
+    --plain) plain=1 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+[ -n "$action" ] || { usage >&2; exit 2; }
+[ "$action" != help ] || { usage; exit 0; }
+
+need_device() {
+  command -v adb >/dev/null 2>&1 ||
+    fail "adb not found. Install Android platform-tools and put adb on PATH." 2
+  local count
+  count=$(adb devices | awk -F'\t' 'NR > 1 && $2 == "device" { n++ } END { print n + 0 }')
+  if [ "$count" -ne 1 ]; then
+    warn "attach exactly one device (the Pixel 9) over adb; found $count."
+    exit 2
+  fi
+}
+
+run_step() {
+  local label=$1
+  shift
+  step "$label"
+  if ! "$@"; then
+    fail "$label"
+  fi
+}
+
+cmd_build() {
+  run_step "building the debug APK" android/gradlew -p android :app:assembleDebug
+  [ -f "$APK" ] || fail "no APK at $APK after the build"
+  say "APK ready: $ROOT/$APK"
+  say "next: scripts/check-android --install"
+}
+
+cmd_install() {
+  need_device
+  [ -f "$APK" ] || fail "no APK at $APK; run scripts/check-android --build first"
+  run_step "installing the APK" adb install -r "$APK"
+  say "installed $APK"
+  say "next: scripts/check-android --reverse"
+}
+
+cmd_reverse() {
+  need_device
+  run_step "reversing tcp:2718 to the PC" adb reverse tcp:2718 tcp:2718
+  say "phone 127.0.0.1:2718 now reaches the PC"
+  say "next: start build/bssh daemon on the PC, then scripts/check-android --launch"
+}
+
+cmd_launch() {
+  need_device
+  run_step "launching the activity" adb shell am start -n "$ACTIVITY"
+  say "next: run the Gboard steps in docs/gboard-check.md"
+}
+
+cmd_capture() {
+  need_device
+  mkdir -p assets || fail "create assets/"
+  capture_to_disk() { adb exec-out screencap -p > "$PNG"; }
+  run_step "capturing the device screen" capture_to_disk
+  [ -s "$PNG" ] || fail "capture wrote no bytes to $PNG"
+  local magic
+  magic=$(od -An -tx1 -N4 "$PNG" | tr -d ' \n')
+  [ "$magic" = "89504e47" ] || fail "$PNG is not a PNG"
+  say "captured $ROOT/$PNG"
+}
+
+"cmd_$action"
+exit $?
