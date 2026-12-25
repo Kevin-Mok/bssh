@@ -505,7 +505,7 @@ app still gate only on the device token, so this card is setup, not enforcement.
 
 - [x] `pin-setup`
 - [x] `wire-auth`
-- [ ] `device-store`
+- [x] `device-store`
 - [ ] `pair-cli`
 - [ ] `daemon-auth`
 - [ ] `android-token`
@@ -532,6 +532,11 @@ app still gate only on the device token, so this card is setup, not enforcement.
 - `wire-auth`, 2026-12-25: `40ed659`; `scripts/check wire.blood 14` printed
   `PASS wire.blood 14 tests`, exit 0. RED first: `unbound_name: auth_of`. Both
   new tests read the contract's lines and `decode_request` stays unchanged.
+- `device-store`, 2026-12-25: `28bf70f`; `scripts/check devices.blood 6`
+  printed `PASS devices.blood 6 tests`, exit 0. Tests use `std.test.TempDir`
+  with prefix `bssh-devices` instead of a literal `/tmp` path; same isolation
+  and cleanup. `entry_of` trims each line, so a padded line still counts, but
+  the token still compares byte-for-byte through `ct_eq`.
 
 ## Final verification
 
