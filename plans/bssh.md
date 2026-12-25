@@ -775,7 +775,7 @@ keystrokes. The Termux view cards were written after reading the pinned
 - [x] `termux-view-vendor`
 - [x] `terminal-activity`
 - [x] `gboard-check`
-- [ ] `readme-android`
+- [x] `readme-android`
 
 Phase 2 decisions:
 
@@ -1030,6 +1030,35 @@ Phase 2 decisions:
   key availability is unproven. `--launch` on a real phone is untested.
   The build-order item "test Gboard input on the Pixel 9" stays unticked
   until the owner runs the checklist with the phone attached.
+- 2026-12-25, `readme-android`, commit `a22b83e`. RED:
+  `grep -c 'bssh-android-terminal' README.md` printed 0. GREEN:
+  `grep -c 'assets/bssh-android-terminal.png' README.md` prints 2, the file
+  exists, and `scripts/verify-shells` exits 0; the orchestrator re-ran all
+  three and read the PNG. The commit holds `README.md` (+48/-6) and
+  `assets/bssh-android-terminal.png` (1080x2400, 65,691 B).
+
+  The worker rejected three captures before the accepted one: the first
+  leaked `kevin@ubuntu-h7` and kept the IME open, the later two still looked
+  noisy. The accepted image shows `BSSH`, `session s4 pid=974325`,
+  DISCONNECT, the prompt `bssh-demo$ `, the typed command, the output
+  `BSSH: real daemon, real PTY` and `notes.md welcome.txt`; no user, host,
+  token or private path appears.
+
+  Ratified deviations: setting `PS1` through the daemon env was overwritten
+  by `/etc/bash.bashrc` and `~/.bashrc`, and `~/.inputrc` turned bash into
+  vi mode (`(ins)`), so the demo used
+  `default_shell = ["/usr/bin/bash", "--rcfile", "/tmp/opencode/bssh-demo.bashrc"]`
+  with `[env] INPUTRC = "/dev/null"` and a demo rc outside the repo; and
+  `adb shell input keyevent 111` did not hide the IME, so it was disabled
+  with `adb shell ime disable`.
+
+  Risks: the proof is emulator-only, so Gboard and touch typing stay
+  unverified on the Pixel 9 and card `gboard-check` remains pending there.
+  The demo session and emulator were shut down; the status-bar clock icon is
+  an emulator artifact.
+
+  Phase 2 is complete for every card. Only the on-device Gboard row of the
+  build order stays open, and it needs the phone attached.
 
 ### Card `daemon-client`
 
