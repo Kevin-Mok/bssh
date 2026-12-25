@@ -1,0 +1,131 @@
+namespace bssh.config
+
+/// The documented `~/.config/bssh/config.toml` with an `[env]` entry.
+const CONFIG_TEXT: str = r#"# ~/.config/bssh/config.toml
+default_shell = ["/usr/bin/fish"]   # argv: program, then its arguments
+listen = "127.0.0.1:2718"           # read once at daemon startup
+startup_cwd = ""                    # "" means $HOME
+term = "xterm-256color"             # TERM for new sessions
+
+[env]                               # overlay applied to every new session
+BSSH_T = "x"
+"#
+
+/// The value stored for `name`, if any.
+priv fn env_lookup(env: [(str, str)], name: str) -> Option<str> {
+    for pair in env {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn request(move program: str, move cwd: str, move env: Vec<(str, str)>) -> SessionRequest {
+    SessionRequest { program: program, args: [], cwd: cwd, env: env, rows: 24, cols: 80 }
+}
+
+test "load of a missing path returns the defaults" {
+    provide { std.sys.MemFs } {
+        let c = load("/no/such/config.toml")?
+        let d = defaults()
+        assert c.shell.program == d.shell.program
+        assert c.shell.args.len() == d.shell.args.len()
+        assert c.env.len() == 0
+        assert c.listen == d.listen
+        assert c.startup_cwd == d.startup_cwd
+        assert c.term == d.term
+    }
+}
+
+test "load parses every field of the config file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/config.toml", std.bytes.of_str(CONFIG_TEXT))?
+        let c = load("/config.toml")?
+        assert c.shell.program == "/usr/bin/fish"
+        assert c.shell.args.is_empty()
+        assert c.listen == "127.0.0.1:2718"
+        assert c.startup_cwd == ""
+        assert c.term == "xterm-256color"
+        assert c.env.len() == 1
+        assert env_lookup(c.env, "BSSH_T") == .Some("x")
+    }
+}
+
+test "an unterminated array fails with Parse and its line number" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/broken.toml", std.bytes.of_str("default_shell = [\n"))?
+        match try load("/broken.toml") {
+            .Err(Error.Parse { line, message }) => {
+                assert line == 1
+                assert message.contains("unterminated")
+            }
+            .Err(_) => assert false
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "resolve rejects a relative program" {
+    provide { std.sys.Env.Test } {
+        match try resolve(defaults(), request("fish", "/tmp", [])) {
+            .Err(Error.Invalid { field, message }) => {
+                assert field == "program"
+                assert message == "program must be an absolute path"
+            }
+            .Err(_) => assert false
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "a request program wins over the config shell" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let req = SessionRequest {
+            program: "/usr/bin/bash"
+            args: ["-l"]
+            cwd: "/tmp"
+            env: []
+            rows: 24
+            cols: 80
+        }
+        let spec = resolve(defaults(), req)?
+        assert spec.program == "/usr/bin/bash"
+        assert spec.args.len() == 1
+        assert spec.cwd == "/tmp"
+        assert spec.rows == 24
+        assert spec.cols == 80
+    }
+}
+
+test "a request env entry wins over the same config entry" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let c = Config { env: [("BSSH_T", "from-config")], ..defaults() }
+        let req = SessionRequest {
+            program: ""
+            args: []
+            cwd: ""
+            env: [("BSSH_T", "from-request")]
+            rows: 24
+            cols: 80
+        }
+        let spec = resolve(c, req)?
+        assert spec.program == "/usr/bin/fish"
+        assert spec.args.is_empty()
+        assert env_lookup(spec.env, "BSSH_T") == .Some("from-request")
+        assert env_lookup(spec.env, "TERM") == .Some("xterm-256color")
+        assert spec.env.len() == 2
+        assert spec.cwd == "/home/tester"
+    }
+}
+
+test "resolve rejects zero rows" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        match try resolve(defaults(), SessionRequest { program: "", args: [], cwd: "/tmp", env: [], rows: 0, cols: 80 }) {
+            .Err(Error.Invalid { field, .. }) => assert field == "rows"
+            .Err(_) => assert false
+            .Ok(_) => assert false
+        }
+    }
+}

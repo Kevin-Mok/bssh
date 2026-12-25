@@ -1,0 +1,316 @@
+namespace bssh.config
+
+/// The configured shell and the arguments every new session starts with.
+pub struct ShellConfig { pub program: str, pub args: Vec<str> }
+
+/// The daemon configuration read from `~/.config/bssh/config.toml`.
+pub struct Config { pub shell: ShellConfig, pub env: Vec<(str, str)>, pub listen: str, pub startup_cwd: str, pub term: str }
+
+/// What a client asks a new session to use.
+pub struct SessionRequest { pub program: str, pub args: Vec<str>, pub cwd: str, pub env: Vec<(str, str)>, pub rows: u16, pub cols: u16 }
+
+/// The exact values a session spawns with.
+pub struct LaunchSpec { pub program: str, pub args: Vec<str>, pub cwd: str, pub env: Vec<(str, str)>, pub rows: u16, pub cols: u16 }
+
+/// A config that cannot be read, parsed or resolved.
+pub enum Error { Parse { line: u64, message: str }, Invalid { field: str, message: str } }
+
+/// The documented defaults; a missing config file leaves them in place.
+pub fn defaults() -> Config {
+    Config {
+        shell: ShellConfig { program: "/usr/bin/fish", args: [] }
+        env: []
+        listen: "127.0.0.1:2718"
+        startup_cwd: ""
+        term: "xterm-256color"
+    }
+}
+
+/// Read `path`; a missing file returns `defaults()`.
+pub fn load(path: str) -> Config needs { std.sys.Fs } fails { Error } {
+    let found = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail Error.Invalid { field: "path", message: "config file could not be read" },
+    }
+    if !found { return defaults() }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Error.Invalid { field: "path", message: "config file could not be read" },
+        std.Malformed { .. } => fail Error.Parse { line: 1, message: "config is not valid UTF-8" },
+    }
+    parse(text)?
+}
+
+/// Turn a request into the exact launch values, request values winning.
+pub fn resolve(c: Config, r: SessionRequest) -> LaunchSpec needs { std.sys.Env } fails { Error } {
+    let program = ""
+    let args: Vec<str> = []
+    if r.program.is_empty() {
+        program = c.shell.program.clone()
+        for a in c.shell.args { args.push(a.clone()) }
+    } else {
+        program = r.program.clone()
+        for a in r.args { args.push(a.clone()) }
+    }
+    if !program.starts_with("/") {
+        fail Error.Invalid { field: "program", message: "program must be an absolute path" }
+    }
+    let cwd = ""
+    if !r.cwd.is_empty() {
+        cwd = r.cwd.clone()
+    } else if !c.startup_cwd.is_empty() {
+        cwd = c.startup_cwd.clone()
+    } else {
+        cwd = home()?
+    }
+    let env: Vec<(str, str)> = []
+    append_env(mut env, c.env)
+    append_env(mut env, [("TERM", c.term.clone())])
+    append_env(mut env, r.env)
+    if r.rows == 0 { fail Error.Invalid { field: "rows", message: "rows must be at least 1" } }
+    if r.cols == 0 { fail Error.Invalid { field: "cols", message: "cols must be at least 1" } }
+    LaunchSpec { program: program, args: args, cwd: cwd, env: env, rows: r.rows, cols: r.cols }
+}
+
+priv fn home() -> str needs { std.sys.Env } fails { Error } {
+    try { std.os.env("HOME")? } catch {
+        NotFound { .. } => fail Error.Invalid { field: "cwd", message: "HOME is not set" },
+    }
+}
+
+/// Append `extra` to `out`; a repeated name keeps its first slot and takes the later value.
+priv fn append_env(mut out: Vec<(str, str)>, extra: [(str, str)]) {
+    for pair in extra {
+        let replaced = false
+        for slot in mut out {
+            if slot.0 == pair.0 {
+                slot.1 = pair.1.clone()
+                replaced = true
+            }
+        }
+        if !replaced { out.push((pair.0.clone(), pair.1.clone())) }
+    }
+}
+
+/// Parse already-read config text line by line.
+priv fn parse(text: str) -> Config fails { Error } {
+    let config = defaults()
+    let in_env = false
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line_no: u64 = i + 1
+        let line = content_of(lines[i])
+        if line.is_empty() { continue }
+        if line.starts_with("[") {
+            if line == "[env]" {
+                in_env = true
+            } else {
+                fail Error.Parse { line: line_no, message: "unknown section" }
+            }
+            continue
+        }
+        let eq = try { line.find("=")? } catch {
+            NotFound { .. } => fail Error.Parse { line: line_no, message: "expected key = value" },
+        }
+        let key = key_of(line, eq)
+        if key.is_empty() { fail Error.Parse { line: line_no, message: "missing key" } }
+        let value = value_of(line, eq)
+        if in_env {
+            config.env.push((key, string_value(value, line_no)?))
+            continue
+        }
+        if key == "default_shell" {
+            let argv = array_value(value, line_no)?
+            if argv.is_empty() {
+                fail Error.Invalid { field: "default_shell", message: "default_shell needs the program first" }
+            }
+            let shell_args: Vec<str> = []
+            for j in 1..argv.len() { shell_args.push(argv[j].clone()) }
+            config.shell = ShellConfig { program: argv[0].clone(), args: shell_args }
+        } else if key == "listen" {
+            config.listen = string_value(value, line_no)?
+        } else if key == "startup_cwd" {
+            config.startup_cwd = string_value(value, line_no)?
+        } else if key == "term" {
+            config.term = string_value(value, line_no)?
+        } else {
+            fail Error.Parse { line: line_no, message: "unknown key" }
+        }
+    }
+    config
+}
+
+/// The text of one line with its `#` comment removed and whitespace trimmed.
+priv fn content_of(line: str) -> str {
+    let quoted = false
+    let end = line.len()
+    for i in 0..line.len() {
+        let c: u8 = line.byte(i)
+        if c == '"' { quoted = !quoted }
+        if c == '#' && !quoted {
+            end = i
+            break
+        }
+    }
+    let text = ""
+    text.push(line[..end])
+    text.trim()
+}
+
+priv fn key_of(line: str, eq: u64) -> str {
+    let key = ""
+    key.push(line[..eq])
+    key.trim()
+}
+
+priv fn value_of(line: str, eq: u64) -> str {
+    let value = ""
+    value.push(line[eq + 1..])
+    value.trim()
+}
+
+/// Decode one quoted string that must be the whole value.
+priv fn string_value(value: str, line: u64) -> str fails { Error } {
+    if !value.starts_with("\"") {
+        fail Error.Parse { line: line, message: "expected a quoted string" }
+    }
+    let decoded = quoted_at(value, 0, line)?
+    if !rest_is_empty(value, decoded.0) {
+        fail Error.Parse { line: line, message: "unexpected text after the quoted string" }
+    }
+    decoded.1
+}
+
+/// Decode an array of quoted strings that must be the whole value.
+priv fn array_value(value: str, line: u64) -> Vec<str> fails { Error } {
+    if !value.starts_with("[") {
+        fail Error.Parse { line: line, message: "expected an array" }
+    }
+    let items: Vec<str> = []
+    let i: u64 = 1
+    let done = false
+    while i < value.len() {
+        i = skip_spaces(value, i)
+        if i >= value.len() { break }
+        if value.byte(i) == ']' {
+            done = true
+            i += 1
+            break
+        }
+        if value.byte(i) != '"' {
+            fail Error.Parse { line: line, message: "expected a quoted string in the array" }
+        }
+        let item = quoted_at(value, i, line)?
+        items.push(item.1)
+        i = skip_spaces(value, item.0)
+        if i >= value.len() { break }
+        let c: u8 = value.byte(i)
+        if c == ',' {
+            i += 1
+            continue
+        }
+        if c == ']' {
+            done = true
+            i += 1
+        }
+        break
+    }
+    if !done { fail Error.Parse { line: line, message: "unterminated array" } }
+    if !rest_is_empty(value, i) {
+        fail Error.Parse { line: line, message: "unexpected text after the array" }
+    }
+    items
+}
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c != ' ' && c != '\t' { break }
+        i += 1
+    }
+    i
+}
+
+priv fn rest_is_empty(s: str, from: u64) -> bool {
+    let i = skip_spaces(s, from)
+    i >= s.len()
+}
+
+/// Decode the quoted string at `start`; returns the index after it and its text.
+priv fn quoted_at(s: str, start: u64, line: u64) -> (u64, str) fails { Error } {
+    let close = start + 1
+    let closed = false
+    while close < s.len() {
+        let c: u8 = s.byte(close)
+        if c == '\\' {
+            close += 2
+            continue
+        }
+        if c == '"' {
+            closed = true
+            break
+        }
+        close += 1
+    }
+    if !closed { fail Error.Parse { line: line, message: "unterminated string" } }
+    let raw = slice_owned(s, start + 1, close)
+    (close + 1, decode_escapes(move raw, line)?)
+}
+
+/// An owned copy of `s[from..to]`, so no view leaves this file.
+priv fn slice_owned(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    out.push(s[from..to])
+    out
+}
+
+/// Expand the `\n`, `\t`, `\r`, `\"` and `\\` escapes in raw string text.
+priv fn decode_escapes(move raw: str, line: u64) -> str fails { Error } {
+    let plain = true
+    for i in 0..raw.len() {
+        if raw.byte(i) == '\\' { plain = false }
+    }
+    if plain { return raw }
+    let out = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let c: u8 = raw.byte(i)
+        if c == '\\' {
+            if i + 1 >= raw.len() {
+                fail Error.Parse { line: line, message: "dangling escape in string" }
+            }
+            let e: u8 = raw.byte(i + 1)
+            if e == 'n' {
+                out.push("\n")
+            } else if e == 't' {
+                out.push("\t")
+            } else if e == 'r' {
+                out.push("\r")
+            } else if e == '"' {
+                out.push("\"")
+            } else if e == '\\' {
+                out.push("\\")
+            } else {
+                fail Error.Parse { line: line, message: "unknown escape in string" }
+            }
+            i += 2
+            continue
+        }
+        let step = rune_len(c)
+        out.push(raw[i..i + step])
+        i += step
+    }
+    out
+}
+
+/// The byte length of the UTF-8 sequence that starts with lead byte `c`.
+priv fn rune_len(c: u8) -> u64 {
+    if c < 128 {
+        1
+    } else if c < 224 {
+        2
+    } else if c < 240 {
+        3
+    } else {
+        4
+    }
+}
