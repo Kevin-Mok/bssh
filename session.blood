@@ -96,6 +96,9 @@ pub fn read(mut s: Session, timeout_ms: u32) -> u64 needs { pty.PtySys, std.os.L
 }
 
 /// Drop the oldest chunks until the kept output fits `HISTORY_MAX`.
+///
+/// Chunks leave from the back after one `reverse`, so no kept chunk is cloned; `slice` would
+/// copy the whole kept history on every read once the cap is reached.
 priv fn trim(mut s: Session) {
     let skip: u64 = 0u64
     while s.total > HISTORY_MAX && skip < s.chunks.len() {
@@ -104,8 +107,14 @@ priv fn trim(mut s: Session) {
         skip += 1u64
     }
     if skip == 0u64 { return }
-    let kept = s.chunks.slice(skip, s.chunks.len())
-    s.chunks = kept
+    s.chunks.reverse()
+    let dropped: u64 = 0u64
+    while dropped < skip {
+        let gone = s.chunks.try_pop()
+        if gone.is_none() { break }
+        dropped += 1u64
+    }
+    s.chunks.reverse()
 }
 
 /// Apply a new size to the PTY and to what `size` reports.
