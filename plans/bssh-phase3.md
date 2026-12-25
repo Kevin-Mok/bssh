@@ -526,6 +526,9 @@ app still gate only on the device token, so this card is setup, not enforcement.
   (`FAIL missing scripts/set-pin`). A pty probe with `script -qec` hid typed
   input after the prompt and wrote the file 0600; `--plain` kept it glyph-free. Note
   for a later card: a paste that lands before `stty -echo` is echoed once.
+- `pin-setup`, 2026-12-25: the owner ran `scripts/set-pin` for real. The default
+  `~/.config/bssh/pin` is mode 0600, 5 bytes, matching `^[0-9]{4}$`; the value
+  was not read back into the transcript.
 
 ## Final verification
 
