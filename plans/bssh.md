@@ -162,7 +162,7 @@ One worker per card, in this order:
 - [x] `project-scaffold`
 - [x] `shell-config`
 - [x] `pty-session`
-- [ ] `session-registry`
+- [x] `session-registry`
 - [ ] `wire-protocol`
 - [ ] `daemon`
 - [ ] `cli-client`
@@ -516,8 +516,8 @@ One worker per card, in this order:
      `close_hup` when `kill = false` or `close_kill` when `kill = true`.
      Closing consumes the session, so nothing may hold it afterwards.
   8. An unknown session answers `unknown_session`.
-  9. `server.shutdown` answers ok, hangs up every session, stops the
-     listener, and returns 0.
+  9. `server.shutdown` answers ok, then calls `registry.close_all(move r)`,
+     which hangs up every session. It stops the listener and returns 0.
   10. Log one line per event to stderr: `bsshd listening on ADDR:PORT`,
       `bsshd session sN started pid=P`, `bsshd session sN exited`,
       `bsshd shutdown`.
@@ -771,6 +771,28 @@ command, result.
     string arrays on one line. Adding the `toml` package would have edited
     `package.blood`, which the card forbids. Any other TOML feature fails
     with `Parse`.
+- 2026-12-24, `session-registry`, commit `11120a7`. The worker saw RED:
+  `FAIL registry.blood: no such file`. The orchestrator re-ran the
+  done-check: `scripts/check registry.blood 6` printed
+  `PASS registry.blood 7 tests`, exit 0. `session.blood` (8 tests),
+  `config.blood` (7) and `main.blood` (1) still print PASS, exit 0. The
+  commit holds only `registry.blood` and `registry_tests.blood`.
+
+  Ratified deviations:
+
+  - `Error` gained `Io { message: str }`, because session I/O failures must
+    map into the registry's single error type.
+  - `close_all(move r: Registry)` was added. A registry that holds linear
+    sessions cannot be dropped, so shutdown and tests must consume it. Card
+    `daemon` calls it for the shutdown hangup.
+  - The forwarding calls, `list`, `alive` and `exit_status` declare
+    `needs { pty.PtySys, std.os.Libc }`: each call moves the session out of
+    its slot and puts it back, and a replaced slot is closed with
+    `close_hup`.
+  - `exit_status` returns none for an unknown id and for a running session,
+    so callers ask `alive` first.
+  - Internally the registry is `Vec<Option<session.Session>>`. Slots only
+    grow, so an id is never reused, and a removed slot stays empty.
 - 2026-12-24, `pty-session`, card commit `b0f2873`, perf follow-up
   `7dce426`, plus the package grant `1e99817`. The worker saw RED:
   `FAIL session.blood: no such file`. The orchestrator re-ran the done-check:
