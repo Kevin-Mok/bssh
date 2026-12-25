@@ -763,6 +763,147 @@ One worker per card, in this order:
   Expected: `lint=0` with no findings, then four PASS lines, exit 0.
 - **Commit**: `refactor(lint): make the phase 1 lint gate green`
 
+## Phase 2 cards: Android terminal
+
+Phase 2 builds the Kotlin client that renders the daemon's output and sends
+keystrokes. The cards land in two batches. The first two do not depend on the
+Termux source. The view cards (`termux-view-vendor`, `terminal-session-shim`,
+`terminal-activity`, `gboard-check`, `readme-android`) are written here once
+the pinned terminal-view source has been read; that research is running and
+its findings will be appended to this section before those cards start.
+
+Phase 2 decisions:
+
+- Package `com.kevinmok.bssh`; Gradle wrapper 8.14.3, AGP 8.11.0, Kotlin
+  2.1.20, JDK 17, `compileSdk 36`, `minSdk 26`, `targetSdk 36`. All four are
+  already cached on this PC, so builds resolve offline after the first run.
+- No Compose and no AndroidX: the activity uses the framework `Activity` and
+  a framework Material theme. Only the unit-test runner is a dependency.
+- The app talks to the daemon over loopback during development:
+  `adb reverse tcp:2718 tcp:2718` maps the phone's `127.0.0.1:2718` to the
+  PC. Tailscale replaces it in phase 3.
+- Headless UI proof and screenshots can run on the cached AVD
+  `Medium_Phone_API_36.1` with `emulator -no-window` plus
+  `adb exec-out screencap`. Gboard checks still need the real Pixel 9, so
+  those steps are marked "ask user".
+- The vendored Termux modules stay Apache-2.0 with their upstream pin and
+  notice recorded. The app's own license stays undecided.
+
+### Card `android-scaffold`
+
+- **Goal**: `./gradlew :app:testDebugUnitTest :app:assembleDebug` builds the
+  app and runs one green JVM test with no device attached.
+- **Files**: create `android/settings.gradle.kts`, `android/build.gradle.kts`,
+  `android/gradle.properties`, `android/app/build.gradle.kts`,
+  `android/app/src/main/AndroidManifest.xml`,
+  `android/app/src/main/java/com/kevinmok/bssh/MainActivity.kt`,
+  `android/app/src/main/res/values/strings.xml`,
+  `android/app/src/main/res/values/themes.xml`,
+  `android/app/src/test/java/com/kevinmok/bssh/ExampleTest.kt`,
+  `android/.gitignore`, plus the generated `android/gradlew`,
+  `android/gradlew.bat` and `android/gradle/wrapper/*`. Forbidden: every
+  other file.
+- **Contract**:
+  - `minSdk 26`, `targetSdk 36`, `compileSdk 36`, Java 17, Kotlin 2.1.20,
+    AGP 8.11.0.
+  - `settings.gradle.kts` names the project `BSSH` and includes `:app`;
+    `build.gradle.kts` declares the two plugins with `apply false`.
+  - `gradle.properties`: `org.gradle.jvmargs=-Xmx2g`,
+    `android.useAndroidX=false`, `kotlin.code.style=official`.
+    `android/local.properties` holds `sdk.dir=/home/kevin/Android/Sdk`; it is
+    git-ignored and never committed. Write it when absent.
+  - `android/.gitignore` excludes `local.properties`, `.gradle/`, `build/`
+    and `*.iml`.
+  - Generate the wrapper once inside `android/` with the cached
+    distribution:
+    `/home/kevin/.gradle/wrapper/dists/gradle-8.14.3-bin/*/gradle-8.14.3/bin/gradle wrapper --gradle-version 8.14.3 --distribution-type bin`
+    Commit `gradlew` (executable), `gradlew.bat` and `gradle/wrapper/`.
+  - `app/build.gradle.kts`: namespace/applicationId `com.kevinmok.bssh`,
+    `versionCode 1`, `versionName "0.2.0"`, one `junit:junit:4.13.2`
+    test dependency, no other dependency.
+  - `MainActivity` is a framework `android.app.Activity` with a black
+    `FrameLayout` (`#0d1117`) and no terminal yet. The manifest declares the
+    activity as exported and the launcher, and `android.permission.INTERNET`.
+  - `themes.xml` defines `Theme.Bss` on `android:Theme.Material.NoActionBar`
+    with `windowBackground #0d1117`, `textColorPrimary #f0f6fc` and
+    `colorAccent #58a6ff`. `strings.xml` sets `app_name` = `BSSH`.
+- **RED then GREEN**: RED: `./gradlew :app:assembleDebug` fails because the
+  project does not exist. GREEN: `BUILD SUCCESSFUL` with the APK at
+  `app/build/outputs/apk/debug/app-debug.apk`.
+- **Done-check**:
+
+  ```bash
+  cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug
+  ```
+
+  Expected: `BUILD SUCCESSFUL`, exit 0 and the APK exists. If a dependency
+  needs a first online resolve, rerun once without `--offline` and report it.
+- **Commit**: `chore(android): scaffold the Kotlin app and pin the toolchain`
+
+### Card `daemon-client`
+
+- **Goal**: Kotlin code encodes and decodes every frame of the wire protocol
+  and drives the real daemon from unit tests, all on the JVM.
+- **Files**: create
+  `android/app/src/main/java/com/kevinmok/bssh/daemon/Wire.kt`,
+  `android/app/src/main/java/com/kevinmok/bssh/daemon/DaemonClient.kt`,
+  `android/app/src/test/java/com/kevinmok/bssh/daemon/WireTest.kt`,
+  `android/app/src/test/java/com/kevinmok/bssh/daemon/DaemonClientTest.kt`.
+  Forbidden: every other file.
+- **Contract**:
+  - `Wire.kt` implements the exact frames from card `wire-protocol` with a
+    hand-written JSON writer and reader for this fixed schema, and base64
+    through `java.util.Base64`. No JSON library and no new dependency.
+    ```kotlin
+    data class SessionInfo(val id: String, val pid: Long, val program: String, val cwd: String, val rows: Int, val cols: Int, val alive: Boolean)
+    sealed interface ServerEvent {
+        data class Output(val session: String, val seq: Long, val data: ByteArray) : ServerEvent
+        data class Replay(val session: String, val fromSeq: Long, val dropped: Long) : ServerEvent
+        data class Exited(val session: String, val code: Int?, val signal: Int?) : ServerEvent
+    }
+    fun requestNew(...): String      // one JSON line
+    fun requestList(): String
+    fun requestInput(session: String, client: String, seq: Long, data: ByteArray): String
+    fun requestResize(session: String, rows: Int, cols: Int): String
+    fun requestAttach(session: String, client: String, since: Long): String
+    fun requestDetach(session: String): String
+    fun requestClose(session: String, kill: Boolean): String
+    fun requestShutdown(): String
+    fun parseResponse(line: String): Response
+    fun parseEvent(line: String): ServerEvent?
+    ```
+    `data` is `ByteArray`; base64 must round-trip `0x00`, `0x1b`, `0xff` and
+    newlines, and `session.list` must parse `alive`, `pid` and dimensions.
+  - `DaemonClient(host: String, port: Int) : Closeable` opens one connection
+    per request, sends one line, reads one line, checks `ok`, and maps a
+    daemon error line to `DaemonException(code, message)`. Methods:
+    `newSession(program: String? = null, args: List<String> = emptyList(),
+    cwd: String? = null, rows: Int = 24, cols: Int = 80,
+    env: Map<String, String> = emptyMap()): String`, `list()`,
+    `attach(session: String, client: String, since: Long,
+    onEvent: (ServerEvent) -> Unit, onEnd: (Throwable?) -> Unit)`,
+    `sendInput(session: String, client: String, seq: Long, bytes: ByteArray): Long`,
+    `resize(session: String, rows: Int, cols: Int)`,
+    `closeSession(session: String, kill: Boolean)`, `shutdown()`, `close()`.
+    `attach` runs one background thread, calls `onEvent` per line, and ends
+    with `onEnd(null)` on a clean EOF or `onEnd(error)` on a failure. It
+    never reconnects by itself; phase 5 adds that.
+  - Tests start a local `ServerSocket` stub inside the test process and speak
+    real JSON lines through `DaemonClient`, so no device and no daemon are
+    needed. No sleeps longer than 50 ms.
+- **RED then GREEN**: RED: `./gradlew :app:testDebugUnitTest` fails because
+  the classes do not exist. GREEN: `BUILD SUCCESSFUL` with at least 12 JVM
+  tests.
+- **Done-check**:
+
+  ```bash
+  cd android && ./gradlew :app:testDebugUnitTest
+  ```
+
+  Expected `BUILD SUCCESSFUL`, exit 0, and this prints 12 or more:
+  `grep -ho 'tests="[0-9]*"' app/build/test-results/testDebugUnitTest/*.xml | awk -F'"' '{s+=$2} END {print s}'`
+- **Commit**: `feat(android): add the JSON line daemon client`
+
 ## Build order
 
 Phase numbers mark where each item's cards live. Phase 1 is above.
