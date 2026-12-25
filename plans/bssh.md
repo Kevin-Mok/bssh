@@ -774,7 +774,7 @@ keystrokes. The Termux view cards were written after reading the pinned
 - [x] `termux-emulator-vendor`
 - [x] `termux-view-vendor`
 - [x] `terminal-activity`
-- [ ] `gboard-check`
+- [x] `gboard-check`
 - [ ] `readme-android`
 
 Phase 2 decisions:
@@ -1009,6 +1009,27 @@ Phase 2 decisions:
     committed: it contains the host name, and the keyboard is AOSP, not
     Gboard. Card `readme-android` captures a clean image with a neutral
     prompt and the IME dismissed.
+- 2026-12-25, `gboard-check`, commit `f3e1c19`. RED:
+  `scripts/check-android --help` exited 127 before the file existed. GREEN:
+  `bash -n` and `--help` exit 0; `shellcheck -s bash` exits 0 after one
+  directive; with no device attached `--launch` exits 2 with
+  `ASK USER attach exactly one device`. The orchestrator re-ran the
+  done-check (exit 0), read the help text and confirmed the no-device
+  path (exit 2). The commit holds `docs/gboard-check.md` (84) and
+  `scripts/check-android` (133, mode 755). The first `--build` attempt
+  failed with `./gradlew: No such file or directory` and was fixed to
+  `android/gradlew -p android`, which built in 784 ms.
+
+  Ratified deviations: one action per invocation; plain payload plus emoji
+  status lines with `--plain`; `--capture` writes
+  `assets/bssh-android-terminal.png`, which belongs to card
+  `readme-android`.
+
+  Risks: no device step ran, so swipe commit, suggestion acceptance,
+  correction and Ctrl-C from Gboard remain unverified, and Gboard's Ctrl
+  key availability is unproven. `--launch` on a real phone is untested.
+  The build-order item "test Gboard input on the Pixel 9" stays unticked
+  until the owner runs the checklist with the phone attached.
 
 ### Card `daemon-client`
 
