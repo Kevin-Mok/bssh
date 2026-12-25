@@ -508,7 +508,7 @@ app still gate only on the device token, so this card is setup, not enforcement.
 - [x] `device-store`
 - [x] `pair-cli`
 - [x] `daemon-auth`
-- [ ] `android-token`
+- [x] `android-token`
 - [ ] `android-connect`
 - [ ] `readme-auth`
 
@@ -547,6 +547,11 @@ app still gate only on the device token, so this card is setup, not enforcement.
   printed its six PASS lines, all exit 0. `scripts/verify-auth` is the plan's
   text verbatim. Live binds: `192.0.2.1:2718` and `[::1]:2718` were refused
   with exit 1. The Tailscale bind itself stays unproven until the owner runs it.
+- `android-token`, 2026-12-25: `59f7de2`; `(cd android && ./gradlew --offline
+  :app:testDebugUnitTest --rerun-tasks)` printed `BUILD SUCCESSFUL`, 16 tests,
+  0 failures, 0 errors. RED first: `No parameter with name 'token' found`.
+  The two new tests read `{"token":"ab","id":1,...}` and the old tests still
+  pass the token-free lines.
 
 ## Final verification
 
