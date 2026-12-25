@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# Ask for a 4-digit PIN on the terminal and store it privately beside the config.
+#
+# The file is mode 0600 and the PIN never reaches stdout, stderr or a log. No
+# caller reads it yet: the daemon and the app still gate only on the device
+# token, so this script is setup, not enforcement.
+#
+# Exit 0 only after the PIN is saved.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: scripts/set-pin [--config PATH] [--force] [--plain]
+
+  --config PATH   store the PIN beside PATH
+                  (default: $BSSH_CONFIG, else $HOME/.config/bssh/config.toml)
+  --force         replace an existing PIN
+  --plain         drop the emoji from messages
+EOF
+}
+
+# The text before the last slash, or "." when there is none.
+dir_of() {
+  case "$1" in
+    */*) printf '%s' "${1%/*}" ;;
+    *) printf '%s' "." ;;
+  esac
+}
+
+config=""
+force=0
+plain=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --config)
+      [ $# -ge 2 ] || { echo "usage error: --config needs a PATH" >&2; exit 2; }
+      config=$2
+      shift 2
+      ;;
+    --force)
+      force=1
+      shift
+      ;;
+    --plain)
+      plain=1
+      shift
+      ;;
+    *)
+      echo "usage error: unexpected argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+except="❌"
+lock="🔐"
+check="✅"
+if [ "$plain" -eq 1 ]; then
+  except=""
+  lock=""
+  check=""
+fi
+
+# Print a failure line, with the glyph only when it is not --plain.
+say_err() {
+  if [ -n "$except" ]; then
+    printf '%s %s\n' "$except" "$1" >&2
+  else
+    printf '%s\n' "$1" >&2
+  fi
+}
+
+# The config path this run works beside.
+if [ -n "$config" ]; then
+  path=$config
+elif [ -n "${BSSH_CONFIG:-}" ]; then
+  path=$BSSH_CONFIG
+else
+  if [ -z "${HOME:-}" ]; then
+    echo "set-pin: no --config and no HOME; refusing to guess a location" >&2
+    exit 1
+  fi
+  path=$HOME/.config/bssh/config.toml
+fi
+
+dir=$(dir_of "$path")
+target="$dir/pin"
+
+if [ -e "$target" ] && [ "$force" -eq 0 ]; then
+  say_err "A PIN already exists at $target. Re-run with --force to replace it."
+  exit 1
+fi
+
+print_prompt() {
+  if [ -n "$lock" ]; then
+    printf '%s Enter a 4-digit PIN: ' "$lock" >&2
+  else
+    printf 'Enter a 4-digit PIN: ' >&2
+  fi
+}
+
+pin=""
+if [ -t 0 ]; then
+  # Save the terminal settings, hide the text while it is typed, restore after.
+  settings=$(stty -g 2>/dev/null || true)
+  stty -echo 2>/dev/null || true
+  print_prompt
+  IFS= read -r pin || pin=""
+  if [ -n "$settings" ]; then
+    stty "$settings" 2>/dev/null || true
+  else
+    stty echo 2>/dev/null || true
+  fi
+  printf '\n' >&2
+else
+  print_prompt
+  IFS= read -r pin || pin=""
+fi
+
+valid=0
+case "$pin" in
+  [0-9][0-9][0-9][0-9]) valid=1 ;;
+esac
+if [ "$valid" -eq 0 ]; then
+  say_err "PIN must be exactly 4 digits."
+  exit 2
+fi
+
+# Create only the missing directories, and tighten only the ones this run made.
+declare -a made=()
+d=$dir
+while [ ! -d "$d" ]; do
+  case "$d" in
+    "." | "/" | "..") break ;;
+  esac
+  made=("$d" "${made[@]}")
+  d=$(dir_of "$d")
+done
+for d in "${made[@]}"; do
+  mkdir -p "$d" 2>/dev/null || { echo "set-pin: cannot create $d" >&2; exit 1; }
+  chmod 700 "$d" 2>/dev/null || true
+done
+
+if ! ( umask 077; printf '%s\n' "$pin" > "$target" ); then
+  echo "set-pin: cannot write $target" >&2
+  exit 1
+fi
+if ! chmod 600 "$target" 2>/dev/null; then
+  echo "set-pin: cannot restrict the mode of $target" >&2
+  exit 1
+fi
+
+printf '%s\n' "$target"
+if [ -n "$check" ]; then
+  printf '%s PIN saved\n' "$check" >&2
+else
+  printf 'PIN saved\n' >&2
+fi
+exit 0

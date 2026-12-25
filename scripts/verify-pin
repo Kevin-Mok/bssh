@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Verify scripts/set-pin: asks for a 4-digit PIN and stores it 0600 beside the
+# config. Never needs a terminal and never touches the real BSSH config.
+#
+# Exit 0 only after six PASS lines, then "PASS set-pin 6 checks".
+# A PIN value only ever appears in a test fixture; messages never print one.
+set -euo pipefail
+
+usage() {
+  echo "usage: scripts/verify-pin   (checks scripts/set-pin without a terminal; exit 0 only on six PASS lines)"
+}
+
+case "${1:-}" in
+  -h | --help) usage; exit 0 ;;
+esac
+[ $# -eq 0 ] || { usage >&2; exit 2; }
+
+cd "$(dirname "$0")/.." || { echo "FAIL cd to the repository root" >&2; exit 2; }
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/bssh-verify-pin.XXXXXX") || { echo "FAIL create a temporary directory" >&2; exit 1; }
+ERR=$T/stderr
+OUT=
+STEP=startup
+
+# shellcheck disable=SC2329  # invoked through the trap below
+cleanup() {
+  rm -rf "$T"
+}
+trap cleanup EXIT
+
+fail() {
+  echo "FAIL $STEP" >&2
+  if [ -s "$ERR" ]; then
+    echo "--- stderr of the last command ---" >&2
+    sed 's/^/  /' "$ERR" >&2
+  fi
+  exit 1
+}
+
+# Run set-pin with the first argument as its single stdin line, the rest as
+# flags. Sets OUT to stdout and returns set-pin's exit status.
+run() {
+  local input=$1
+  shift
+  local rc=0
+  OUT=$(printf '%s\n' "$input" | scripts/set-pin "$@" 2>"$ERR") || rc=$?
+  return "$rc"
+}
+
+step_lint() {
+  local f
+  STEP=lint
+  for f in scripts/set-pin scripts/verify-pin; do
+    bash -n "$f" 2>"$ERR" || fail
+  done
+  if command -v shellcheck >/dev/null 2>&1; then
+    for f in scripts/set-pin scripts/verify-pin; do
+      shellcheck "$f" 2>"$ERR" || fail
+    done
+  else
+    echo "note: shellcheck not found; skipping shellcheck" >&2
+  fi
+  echo "PASS set-pin scripts parse and lint"
+}
+
+step_roundtrip() {
+  STEP=roundtrip
+  run 1234 --config "$T/c.toml" || fail
+  [ "$OUT" = "$T/pin" ] || {
+    echo "stdout is not the target path: $OUT" >"$ERR"
+    fail
+  }
+  [ "$(stat -c %a "$T/pin")" = 600 ] || {
+    echo "PIN file mode is $(stat -c %a "$T/pin"), expected 600" >"$ERR"
+    fail
+  }
+  [ "$(cat "$T/pin")" = 1234 ] || {
+    echo "PIN file content is not the four digits entered" >"$ERR"
+    fail
+  }
+  echo "PASS set-pin writes a private PIN beside the config"
+}
+
+step_dir_mode() {
+  STEP=dir-mode
+  run 1234 --config "$T/made/c.toml" || fail
+  [ "$(stat -c %a "$T/made")" = 700 ] || {
+    echo "created directory mode is $(stat -c %a "$T/made"), expected 700" >"$ERR"
+    fail
+  }
+  mkdir -p "$T/keep" || fail
+  chmod 755 "$T/keep" || fail
+  run 1234 --config "$T/keep/c.toml" || fail
+  [ "$(stat -c %a "$T/keep")" = 755 ] || {
+    echo "existing directory mode changed to $(stat -c %a "$T/keep")" >"$ERR"
+    fail
+  }
+  echo "PASS set-pin creates a 0700 directory and leaves an existing one alone"
+}
+
+step_existing() {
+  local rc=0
+  STEP=existing
+  rm -f "$T/pin"
+  run 1234 --config "$T/c.toml" || fail
+  run 5678 --config "$T/c.toml" || rc=$?
+  [ "$rc" -eq 1 ] || {
+    echo "a second run exited $rc, expected 1" >"$ERR"
+    fail
+  }
+  [ "$(cat "$T/pin")" = 1234 ] || {
+    echo "a refused run changed the file" >"$ERR"
+    fail
+  }
+  run 5678 --config "$T/c.toml" --force || fail
+  [ "$(cat "$T/pin")" = 5678 ] || {
+    echo "--force did not replace the PIN" >"$ERR"
+    fail
+  }
+  echo "PASS set-pin refuses an existing PIN and --force replaces it"
+}
+
+step_invalid() {
+  local bad n=0 rc
+  STEP=invalid-pin
+  for bad in "" 123 12345 12a4 abcd; do
+    n=$((n + 1))
+    rm -f "$T/inv/pin"
+    rc=0
+    run "$bad" --config "$T/inv/c.toml" || rc=$?
+    [ "$rc" -eq 2 ] || {
+      echo "invalid case $n exited $rc, expected 2" >"$ERR"
+      fail
+    }
+    [ ! -e "$T/inv/pin" ] || {
+      echo "invalid case $n created a PIN file" >"$ERR"
+      fail
+    }
+  done
+  echo "PASS set-pin refuses anything but four digits and creates nothing"
+}
+
+step_usage() {
+  local rc home
+  STEP=usage-and-default
+  rc=0
+  scripts/set-pin --bogus >/dev/null 2>"$ERR" </dev/null || rc=$?
+  [ "$rc" -eq 2 ] || {
+    echo "--bogus exited $rc, expected 2" >"$ERR"
+    fail
+  }
+  rc=0
+  scripts/set-pin -h >/dev/null 2>"$ERR" </dev/null || rc=$?
+  [ "$rc" -eq 0 ] || {
+    echo "-h exited $rc, expected 0" >"$ERR"
+    fail
+  }
+  home=$T/home
+  mkdir -p "$home" || fail
+  rc=0
+  printf '%s\n' 4321 | env -u BSSH_CONFIG HOME="$home" scripts/set-pin >/dev/null 2>"$ERR" || rc=$?
+  [ "$rc" -eq 0 ] || {
+    echo "the default location run exited $rc, expected 0" >"$ERR"
+    fail
+  }
+  [ "$(cat "$home/.config/bssh/pin")" = 4321 ] || {
+    echo "the default location did not get the PIN" >"$ERR"
+    fail
+  }
+  [ "$(stat -c %a "$home/.config/bssh/pin")" = 600 ] || {
+    echo "the default location file mode is $(stat -c %a "$home/.config/bssh/pin"), expected 600" >"$ERR"
+    fail
+  }
+  rc=0
+  printf '%s\n' 4321 | env BSSH_CONFIG="$T/b/c.toml" scripts/set-pin >/dev/null 2>"$ERR" || rc=$?
+  [ "$rc" -eq 0 ] || {
+    echo "the BSSH_CONFIG run exited $rc, expected 0" >"$ERR"
+    fail
+  }
+  [ -e "$T/b/pin" ] || {
+    echo "BSSH_CONFIG did not place the PIN beside that file" >"$ERR"
+    fail
+  }
+  echo "PASS set-pin usage errors, help and both default locations"
+}
+
+[ -f scripts/set-pin ] || { STEP=missing-scripts; echo "FAIL missing scripts/set-pin" >&2; exit 1; }
+scripts/set-pin --help >/dev/null 2>&1 || { STEP=missing-scripts; echo "FAIL scripts/set-pin --help" >&2; exit 1; }
+
+step_lint || exit 1
+step_roundtrip || exit 1
+step_dir_mode || exit 1
+step_existing || exit 1
+step_invalid || exit 1
+step_usage || exit 1
+echo "PASS set-pin 6 checks"
+exit 0
