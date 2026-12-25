@@ -766,11 +766,16 @@ One worker per card, in this order:
 ## Phase 2 cards: Android terminal
 
 Phase 2 builds the Kotlin client that renders the daemon's output and sends
-keystrokes. The cards land in two batches. The first two do not depend on the
-Termux source. The view cards (`termux-view-vendor`, `terminal-session-shim`,
-`terminal-activity`, `gboard-check`, `readme-android`) are written here once
-the pinned terminal-view source has been read; that research is running and
-its findings will be appended to this section before those cards start.
+keystrokes. The Termux view cards were written after reading the pinned
+`v0.118.3` source. One worker per card, in this order:
+
+- [x] `android-scaffold`
+- [ ] `daemon-client`
+- [ ] `termux-emulator-vendor`
+- [ ] `termux-view-vendor`
+- [ ] `terminal-activity`
+- [ ] `gboard-check`
+- [ ] `readme-android`
 
 Phase 2 decisions:
 
@@ -840,6 +845,22 @@ Phase 2 decisions:
   needs a first online resolve, rerun once without `--offline` and report it.
 - **Commit**: `chore(android): scaffold the Kotlin app and pin the toolchain`
 
+  Result: commit `c0823d8`. RED: `cd android` exits 1 and `./gradlew` exits
+  127 before the project exists. GREEN:
+  `./gradlew --offline :app:testDebugUnitTest :app:assembleDebug` prints
+  `BUILD SUCCESSFUL`, exit 0, after a `clean`; the APK is 830 KB and one JVM
+  test passes. The wrapper came from the cached 8.14.3 distribution. The
+  commit holds fourteen files under `android/`; `local.properties` is
+  ignored and uncommitted, and `gradlew` is mode 755. The orchestrator
+  re-ran the offline build: `BUILD SUCCESSFUL in 846 ms`, exit 0.
+  Notes: `junit:junit:4.13.2` resolved online on the first run, so later
+  builds are offline-clean; `gradlew.bat` is committed as CRLF and git warns
+  it will normalize, which is harmless on Linux and fixable with
+  `.gitattributes` when `android/` next changes; the scaffold test asserts a
+  theme constant, not a UI. The pins are proven only for the scaffold;
+  research suggested AGP 8.13.2 with Kotlin 2.5.0 for API 36.1 support, and
+  the cached pair stays until a module needs the newer one.
+
 ### Card `daemon-client`
 
 - **Goal**: Kotlin code encodes and decodes every frame of the wire protocol
@@ -903,6 +924,226 @@ Phase 2 decisions:
   Expected `BUILD SUCCESSFUL`, exit 0, and this prints 12 or more:
   `grep -ho 'tests="[0-9]*"' app/build/test-results/testDebugUnitTest/*.xml | awk -F'"' '{s+=$2} END {print s}'`
 - **Commit**: `feat(android): add the JSON line daemon client`
+
+### Termux facts for the view cards
+
+Checked on 2026-12-25 against termux-app `v0.118.3`
+(`5b657c6adf4304e5198951ce815fe0205dcac29c`). `terminal-view` and
+`terminal-emulator` are Apache-2.0 under the repo's GPLv3 exception. `JNI.c`
+and `JNI.java` exist only to open a local PTY; `TerminalSession.java` is the
+only caller, so both are dropped. `TerminalView` is hard-wired to the
+concrete class `com.termux.terminal.TerminalSession`, so the shim keeps that
+class name and lives in the vendored emulator module. `TerminalEmulator` is
+fed with `append(byte[], length)` and redrawn with `TerminalView.onScreenUpdated()`.
+A probe on this PC with Gradle 8.14.3, JDK 17 and `compileSdk 36` built the
+emulator module and ran its 145 JVM tests green with no device.
+
+### Card `termux-emulator-vendor`
+
+- **Goal**: the vendored Termux emulator module builds with no JNI and no
+  local PTY.
+- **Files**: create `android/terminal-emulator/build.gradle.kts` and
+  `android/terminal-emulator/src/main/java/com/termux/terminal/<file>.java`
+  for these twelve upstream files, fetched verbatim from
+  `https://raw.githubusercontent.com/termux/termux-app/v0.118.3/terminal-emulator/src/main/java/com/termux/terminal/<file>`:
+  `ByteQueue`, `KeyHandler`, `Logger`, `TerminalBuffer`, `TerminalColorScheme`,
+  `TerminalColors`, `TerminalEmulator`, `TerminalOutput`, `TerminalRow`,
+  `TerminalSessionClient`, `TextStyle`, `WcWidth`. Edit
+  `android/settings.gradle.kts` to include `:terminal-emulator`.
+  Excluded: `JNI.java` and `TerminalSession.java`. Forbidden: every other
+  file. Record the upstream pin and the Apache-2.0 note in
+  `android/terminal-emulator/README.md`.
+- **Contract**: module build file:
+
+  ```kotlin
+  plugins { id("com.android.library") }
+  android {
+      namespace = "com.termux.terminal"
+      compileSdk = 36
+      defaultConfig { minSdk = 26 }
+      compileOptions {
+          sourceCompatibility = JavaVersion.VERSION_17
+          targetCompatibility = JavaVersion.VERSION_17
+      }
+      testOptions { unitTests.isReturnDefaultValues = true }
+  }
+  ```
+
+  No `externalNativeBuild`, no `ndkVersion`, no publishing block, no JNI,
+  and no `<manifest package=...>`. The emulator module must compile without
+  `TerminalSession`, which arrives in the next card.
+- **RED then GREEN**: RED: `./gradlew :terminal-emulator:assembleDebug`
+  fails because the module does not exist. GREEN: `BUILD SUCCESSFUL`.
+- **Done-check**:
+  ```bash
+  cd android && ./gradlew :terminal-emulator:assembleDebug
+  ```
+  Expected `BUILD SUCCESSFUL`, exit 0.
+- **Commit**: `chore(android): vendor the Termux emulator without JNI`
+
+### Card `termux-view-vendor`
+
+- **Goal**: the vendored view compiles against the emulator and the
+  socket-backed `TerminalSession` passes its JVM tests.
+- **Files**: create `android/terminal-view/build.gradle.kts`,
+  `android/terminal-view/src/main/java/com/termux/view/**` (seven upstream
+  files: `TerminalView`, `TerminalRenderer`, `TerminalViewClient`,
+  `GestureAndScaleRecognizer`, `textselection/CursorController`,
+  `textselection/TextSelectionCursorController`,
+  `textselection/TextSelectionHandleView`,
+  each fetched from
+  `https://raw.githubusercontent.com/termux/termux-app/v0.118.3/terminal-view/src/main/java/com/termux/view/<path>`),
+  `android/terminal-view/src/main/res/drawable/text_select_handle_left_material.xml`,
+  `android/terminal-view/src/main/res/drawable/text_select_handle_right_material.xml`,
+  `android/terminal-view/src/main/res/values/strings.xml` (upstream paths
+  under `terminal-view/src/main/res/`),
+  `android/terminal-emulator/src/main/java/com/termux/terminal/TerminalSession.java`
+  (the shim), `android/terminal-emulator/src/test/java/com/termux/terminal/SocketSessionTest.java`.
+  Edit `android/settings.gradle.kts` to include `:terminal-view` and
+  `android/app/build.gradle.kts` to depend on it. Forbidden: every other
+  file.
+- **Contract**:
+  - `terminal-view` build file: same shape as `terminal-emulator`, with
+    `namespace = "com.termux.view"` and
+    `api(project(":terminal-emulator"))` plus
+    `implementation("androidx.annotation:annotation:1.3.0")`.
+  - The shim keeps the upstream class name and package and extends
+    `TerminalOutput`:
+
+    ```java
+    public class TerminalSession extends TerminalOutput {
+        public interface Sink {
+            void sendInput(byte[] bytes);   // must base64 this into session.input
+            void sendResize(int columns, int rows);
+        }
+        public TerminalSession(int columns, int rows, int cellWidthPixels, int cellHeightPixels, TerminalSessionClient client);
+        public void setSink(Sink sink);      // called on the UI thread after attach
+        public void feed(byte[] bytes, int length);   // daemon output; appends to the emulator
+        public TerminalEmulator getEmulator();
+        public void reset();
+        public void notifyScreenUpdate();    // terminalView.onScreenUpdated() happens in the screen callback
+        // write(byte[], int, int), writeCodePoint(boolean, int), updateSize(...), titleChanged(...) as TerminalOutput requires
+    }
+    ```
+
+    Rules: `write` and `writeCodePoint` forward UTF-8 bytes to
+    `Sink.sendInput` (drop input when no sink is set); `updateSize` resizes
+    the emulator and calls `Sink.sendResize`; `feed` appends to the emulator
+    and calls `notifyScreenUpdate`; base64 uses `java.util.Base64`
+    (API 26), never `android.util.Base64`, so JVM tests run. The class
+    contains no `JNI`, no `System.loadLibrary`, no `createSubprocess`.
+  - `SocketSessionTest` (JUnit 4, JVM) covers: a `write` reaches the sink
+    byte for byte; `writeCodePoint` with `prependEscape` emits the
+    escape-prefixed UTF-8; `updateSize` forwards columns and rows and the
+    emulator reports the new size; `feed("hi")` then
+    `getEmulator().getScreen().getTranscriptText()` contains `hi`; input
+    before `setSink` is dropped without crashing. Four or more tests.
+- **RED then GREEN**: RED: `./gradlew :terminal-view:assembleDebug` fails
+  because the module and shim do not exist. GREEN: `BUILD SUCCESSFUL` and the
+  four JVM tests pass.
+- **Done-check**:
+  ```bash
+  cd android && ./gradlew :terminal-emulator:testDebugUnitTest :terminal-view:assembleDebug
+  ```
+  Expected `BUILD SUCCESSFUL`, exit 0, and this prints 4 or more:
+  `grep -ho 'tests="[0-9]*"' terminal-emulator/build/test-results/testDebugUnitTest/*.xml | awk -F'"' '{s+=$2} END {print s}'`
+- **Commit**: `feat(android): vendor the Termux view with a socket-backed session`
+
+### Card `terminal-activity`
+
+- **Goal**: the app shows one live daemon session in the terminal view and
+  sends keystrokes back.
+- **Files**: edit `android/app/src/main/java/com/kevinmok/bssh/MainActivity.kt`;
+  create `android/app/src/main/java/com/kevinmok/bssh/terminal/TerminalController.kt`,
+  `android/app/src/test/java/com/kevinmok/bssh/terminal/TerminalControllerTest.kt`.
+  Forbidden: every other file.
+- **Contract**:
+  - `TerminalController(client: DaemonClient, screen: Screen)` where
+    `interface Screen { fun redraw(session: TerminalSession) }`. It creates
+    the session (`client.newSession(rows = rows, cols = cols)`), builds
+    `TerminalSession`, wires its `Sink` to `DaemonClient.sendInput` with a
+    monotonically increasing `seq` and `sendResize`, attaches with
+    `client.attach(session, clientId, 0L, onEvent, onEnd)`, and on
+    `Output`/`Replay` feeds the bytes then calls `screen.redraw`. Methods:
+    `connect(): String` (session id), `disconnect()`, `resize(cols, rows)`.
+    `clientId` is 17 characters starting with `a`, random.
+  - `MainActivity`: framework `Activity`, black `LinearLayout` with a header
+    `TextView` (`BSSH` on the left, `session s1 pid=... ` in the middle, a
+    `Disconnect` button on the right) and the `TerminalView` below. On
+    `onCreate` it connects to `com.kevinmok.bssh.BuildConfig.BSSH_HOST`
+    (`127.0.0.1` by default) and `BSSH_PORT` (`2718`), builds the view,
+    attaches, and shows `Disconnected` in the header on `onEnd`. On
+    `onDestroy` it calls `disconnect()`.
+    A `TerminalViewClient` implementation returns false from `onKeyDown`,
+    handles `onCodePoint` through the view default, and returns defaults for
+    the rest.
+  - `app/build.gradle.kts` adds `implementation(project(":terminal-view"))`
+    and `buildConfigField("String", "BSSH_HOST", "\"127.0.0.1\"")` plus
+    `BSSH_PORT` `"2718"`. Enable `buildFeatures { buildConfig = true }`.
+  - Unit tests drive `TerminalController` with a fake `DaemonClient`
+    (subclass or interface) and a fake `Screen`: connect returns `s1`,
+    output bytes reached the session, a resize forwards, disconnect ends the
+    attach. Four or more tests. No Android class is touched in tests.
+- **RED then GREEN**: RED: `./gradlew :app:testDebugUnitTest
+  :app:assembleDebug` fails. GREEN: `BUILD SUCCESSFUL` with its tests.
+- **Done-check**:
+  ```bash
+  cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug
+  ```
+  Expected `BUILD SUCCESSFUL`, exit 0, and this prints 16 or more:
+  `grep -ho 'tests="[0-9]*"' app/build/test-results/testDebugUnitTest/*.xml | awk -F'"' '{s+=$2} END {print s}'`
+- **Commit**: `feat(android): show a live daemon session in the terminal view`
+
+### Card `gboard-check`
+
+- **Goal**: a repeatable on-device check that Gboard input commits once and
+  shortcuts survive.
+- **Files**: create `docs/gboard-check.md`, `scripts/check-android`
+  (executable). Forbidden: every other file.
+- **Contract**: `scripts/check-android` takes
+  `[--help|--build|--install|--reverse|--launch|--capture]`, needs
+  `adb`, finds the one attached device, and exits 2 when zero or more than
+  one device is attached. `--build` runs `./gradlew -p android
+  :app:assembleDebug`; `--install` installs the APK; `--reverse` runs
+  `adb reverse tcp:2718 tcp:2718`; `--launch` starts the activity;
+  `--capture` writes `assets/bssh-android-terminal.png` via
+  `adb exec-out screencap -p`. Every device step is marked "ask user".
+  `docs/gboard-check.md` starts with an overview, then the manual steps:
+  swipe-type a word, accept a suggestion, correct a committed word, run a
+  terminal shortcut (Ctrl-C) from Gboard, and confirm each committed text
+  appears once. It also records the observed result next to each step.
+- **RED then GREEN**: RED: `scripts/check-android --help` fails because the
+  script does not exist. GREEN: `--help` exits 0, `bash -n` exits 0, and the
+  phone steps are listed for the user.
+- **Done-check**:
+  ```bash
+  bash -n scripts/check-android && scripts/check-android --help >/dev/null
+  ```
+  Expected: no output, exit 0.
+- **Commit**: `docs(android): add the Gboard checklist and the phone helper`
+
+### Card `readme-android`
+
+- **Goal**: the README shows the Android client and its real proof.
+- **Files**: edit `README.md`; create `assets/bssh-android-terminal.png`.
+  Forbidden: every other file.
+- **Contract**: capture with the cached emulator, headless, so the desktop
+  stays untouched: start `emulator -avd Medium_Phone_API_36.1 -no-window
+  -gpu swiftshader_indirect`, `adb wait-for-device`; install the APK,
+  `adb reverse tcp:2718 tcp:2718`, run a real daemon with a demo session,
+  launch the app, wait for output, and `adb exec-out screencap -p >
+  assets/bssh-android-terminal.png`. Add a `## The Android Client` section
+  after `## The PC Client`, tick Android in the status table, document the
+  adb reverse test loop and the Gboard checklist link. Keep every reference
+  relative.
+- **RED then GREEN**: RED: `grep -c 'bssh-android-terminal' README.md`
+  prints `0`. GREEN: it prints at least `1` and the file resolves.
+- **Done-check**:
+  ```bash
+  grep -c 'assets/bssh-android-terminal.png' README.md && test -f assets/bssh-android-terminal.png && scripts/verify-shells >/dev/null
+  ```
+  Expected: `1` or more, then exit 0.
+- **Commit**: `docs(readme): add the Android client and its proof`
 
 ## Build order
 
