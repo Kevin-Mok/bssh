@@ -1,11 +1,12 @@
 namespace bssh.cli
 
 /// The one-line usage text returned for every parse error.
-pub const USAGE: str = "usage: bssh [--server ADDR:PORT] [--version] <command>\ncommands: daemon, new, list, pid, attach, expect, send, resize, signal, close, shutdown"
+pub const USAGE: str = "usage: bssh [--server ADDR:PORT] [--version] <command>\ncommands: daemon, pair, new, list, pid, attach, expect, send, resize, signal, close, shutdown"
 
 /// One parsed client command.
 pub enum Command {
     Daemon { config_path: str, listen: str }
+    Pair { name: str, config_path: str }
     New { program: str, args: Vec<str>, cwd: str, rows: u16, cols: u16, env: Vec<(str, str)> }
     List
     Pid { session: str }
@@ -111,6 +112,9 @@ pub fn parse(server: str, args: Vec<str>) -> Result<Command, str> {
     if name == "daemon" {
         return daemon_of(args, at + 1u64)
     }
+    if name == "pair" {
+        return pair_of(args, at + 1u64)
+    }
     if name == "new" {
         return new_of(args, at + 1u64)
     }
@@ -177,6 +181,37 @@ priv fn daemon_of(args: Vec<str>, at: u64) -> Result<Command, str> {
         }
     }
     .Ok(Command.Daemon { config_path: config_path, listen: listen })
+}
+
+/// The pair subcommand's device name and optional config path.
+priv fn pair_of(args: Vec<str>, at: u64) -> Result<Command, str> {
+    let name = ""
+    let config_path = ""
+    let i = at
+    while i < args.len() {
+        if args[i] == "--name" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            name = value
+            i += 2u64
+        } else if args[i] == "--config" {
+            let .Some(value) = value_after(args, i) else { return .Err(USAGE.clone()) }
+            config_path = value
+            i += 2u64
+        } else {
+            return .Err(USAGE.clone())
+        }
+    }
+    if !bssh.devices.valid_name(name) {
+        return .Err(USAGE.clone())
+    }
+    .Ok(Command.Pair { name: name, config_path: config_path })
+}
+
+/// A device error as one `bssh: ...` line, never including a token.
+priv fn device_error_text(message: str) -> str {
+    let out = "bssh: "
+    out.push(message)
+    out
 }
 
 /// The new subcommand's flags; omitted values stay empty so the daemon fills them.
@@ -535,6 +570,26 @@ pub fn run(server: str, argv: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc,
         Command.Daemon { config_path, listen } => {
             let path = if config_path.is_empty() { default_config_path() } else { config_path }
             bssh.daemon.run(bssh.daemon.Options { config_path: path, listen: listen })
+        },
+        Command.Pair { name, config_path } => {
+            let path = if config_path.is_empty() { default_config_path() } else { config_path }
+            let paired = try bssh.devices.pair(bssh.devices.dir_of(path), name)
+            match paired {
+                .Ok(file) => {
+                    let out = file
+                    out.push("\n")
+                    say(out)
+                    0u8
+                },
+                .Err(bssh.devices.Error.Invalid { message }) => {
+                    warn(device_error_text(message))
+                    1u8
+                },
+                .Err(bssh.devices.Error.Io { message }) => {
+                    warn(device_error_text(message))
+                    1u8
+                },
+            }
         },
         Command.New { program, args, cwd, rows, cols, env } => {
             let line = new_line(program, args, cwd, rows, cols, env)

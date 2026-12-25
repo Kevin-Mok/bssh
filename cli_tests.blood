@@ -91,3 +91,15 @@ test "pid, resize, close and shutdown parse" {
     let .Ok(cmd) = parse("127.0.0.1:2718", ["shutdown"]) else { assert false; return }
     let .Shutdown = cmd else { assert false; return }
 }
+
+test "pair with a name and config parses" {
+    let .Ok(cmd) = parse("127.0.0.1:2718", ["pair", "--name", "pixel9", "--config", "/x/c.toml"]) else { assert false; return }
+    let .Pair { name, config_path } = cmd else { assert false; return }
+    assert name == "pixel9"
+    assert config_path == "/x/c.toml"
+}
+
+test "pair without a valid name is a usage error" {
+    assert parse("127.0.0.1:2718", ["pair"]).is_err()
+    assert parse("127.0.0.1:2718", ["pair", "--name", "../x"]).is_err()
+}
