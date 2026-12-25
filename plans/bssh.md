@@ -169,7 +169,7 @@ One worker per card, in this order:
 - [x] `session-registry`
 - [x] `wire-protocol`
 - [x] `daemon`
-- [ ] `cli-client`
+- [x] `cli-client`
 - [ ] `shell-compat-verify`
 - [ ] `readme`
 
@@ -637,26 +637,29 @@ One worker per card, in this order:
      `build/bssh daemon --config TMP/config.toml --listen 127.0.0.1:PORT`
      in the background and wait until `build/bssh list` exits 0.
   2. Row 1. Write the config with `default_shell = ["/usr/bin/fish"]`.
-     `new` gives A. `send A 'echo SHELL=$0\r'`, then `expect A SHELL=fish`.
-     Record the pid with `pid A`. Rewrite the same config file with
-     `default_shell = ["/usr/bin/bash"]`. `new` gives B.
-     `send B 'echo SHELL=$0\r'`, then `expect B SHELL=bash`. Assert `pid A`
-     is unchanged and `send A 'echo STILL-ALIVE\r'` then
-     `expect A STILL-ALIVE` succeeds. Print
+     `new` gives A. `send A 'echo SHELL=$0' --newline`, then
+     `expect A SHELL=fish`. Record the pid with `pid A`. Rewrite the same
+     config file with `default_shell = ["/usr/bin/bash"]`. `new` gives B.
+     `send B 'echo SHELL=$0' --newline`, then `expect B SHELL=bash`.
+     Assert `pid A` is unchanged and `send A 'echo STILL-ALIVE' --newline`
+     then `expect A STILL-ALIVE` succeeds. Print
      `PASS row1 fish survives default change to bash`.
   3. Row 2, for A then B. Use nano.
-     - Editor: `send X nano\r`, `expect X "Get Help"`.
-     - Resize: `resize X 33 100`, `send X $'\x18'`, `send X 'stty size\r'`,
-       `expect X "33 100"`.
-     - Suspend and resume: `send X nano\r`, `expect X "Get Help"`,
-       `send X $'\x1a'`, `send X 'fg\r'`, `expect X "Get Help"`,
-       `send X $'\x18'`, `send X 'echo RESUMED\r'`, `expect X RESUMED`.
-     - Interrupt: `send X 'sleep 30\r'`, sleep 0.3 seconds,
-       `send X $'\x03'`, `send X 'echo INTERRUPTED\r'`, `expect X INTERRUPTED
-       --timeout 5`.
+     - Editor: `send X nano --newline`, `expect X "Get Help"`.
+     - Resize: `resize X 33 100`, `send X $'\x18'` (Ctrl-X quits nano),
+       `send X 'stty size' --newline`, `expect X "33 100"`.
+     - Suspend and resume: `send X nano --newline`, `expect X "Get Help"`,
+       `send X $'\x1a'`, `send X 'fg' --newline`, `expect X "Get Help"`,
+       `send X $'\x18'`, `send X 'echo RESUMED' --newline`,
+       `expect X RESUMED`.
+     - Interrupt: `send X 'sleep 30' --newline`, sleep 0.3 seconds,
+       `send X $'\x03'`, `send X 'echo INTERRUPTED' --newline`,
+       `expect X INTERRUPTED --timeout 5`.
      Print `PASS row2 <shell>`.
-  4. Row 3, for A then B. `send X 'cd /tmp\r'`, `send X 'echo CWD=$(pwd)\r'`,
-     `expect X CWD=/tmp`. Every `send` and `expect` opens a new connection,
+  4. Row 3, for A then B. `send X 'cd /tmp' --newline`,
+     `send X 'echo CWD=$(pwd)' --newline`, `expect X CWD=/tmp`.
+     `send` passes its argument verbatim, so every command that needs Enter
+     uses `--newline`; control bytes use bash `$'\xNN'`. Every `send` and `expect` opens a new connection,
      so each one is a disconnect and reattach. Then `expect X CWD=/tmp --since
      0` proves history replay, `pid X` is unchanged, and `list` shows the
      same pid. Print `PASS row3 <shell>`.
@@ -897,6 +900,48 @@ command, result.
 - The daemon's `session.list` workaround (`exit_status(...).is_none()`) is
   redundant since `0db3ae4`; simplify it the next time `daemon.blood` is
   edited.
+- 2026-12-25, `cli-client`, commit `12f94ff`. RED: `FAIL cli.blood: no such
+  file` and `FAIL attach.blood: no such file`. GREEN: `PASS cli.blood 10
+  tests` and `PASS attach.blood 3 tests`; daemon, registry, session,
+  config, wire and main still PASS, all exit 0. `blood build bssh.main -o
+  build/bssh` exit 0; `./build/bssh --version` prints `bssh 0.1.0`,
+  `./build/bsshd --version` prints `bsshd 0.1.0`, `--help` exits 2. The
+  commit holds `cli.blood`, `cli_tests.blood`, `attach.blood`,
+  `attach_tests.blood` and `main.blood` (+54/-27).
+
+  Orchestrator live smoke on the real binaries passed all sixteen steps:
+  the daemon accepts `list`, `new` prints `s1`, `list` shows that id, a pid,
+  `alive`, fish, `/tmp` and 24x80, `pid` prints a number, `send "echo
+  CLI-SMOKE" --newline` answers `applied=1`, `expect` finds `CLI-SMOKE`,
+  `attach` under a pty prints the shell output and exits 0 on Ctrl-\\, the
+  pid is unchanged after detach, `resize 33 100` makes `stty size` report
+  `33 100`, `close --kill` empties the list, and `shutdown` exits 0 with
+  daemon exit 0.
+
+  Ratified deviations:
+
+  - No `terminal` package: raw mode and size come from `std.sys.Tty`, as
+    the facts above say.
+  - The program name comes from `argv0_bytes()`, because
+    `std.os.args()[0]` is the first argument in this toolchain.
+  - `client_id` is 8 random bytes as 16 hex characters, prefixed with `a`.
+  - Attach sends an initial resize from the terminal size, so a shell
+    starts at the client's dimensions.
+  - Ten cli tests instead of eight; attach has the specified three.
+  - A reconnect reuses the client id with `since = last + 1`; input typed
+    while disconnected is not resent.
+
+  Risks:
+
+  - `attach` is single-threaded (zero-timeout poll plus a 5 ms idle sleep);
+    unmeasured with many clients.
+  - Detaching in the same input chunk as printed output can exit before
+    that output prints.
+  - `expect` reads 100 ms slices, so a timeout resolves at about 100 ms.
+  - `signal` shares the tested simple path but was not live-fired.
+  - Networking has no automated tests; the live smoke is the evidence.
+  - The attach surface now exists, so card `readme` can capture real
+    screenshots.
 - 2026-12-24, `pty-session`, card commit `b0f2873`, perf follow-up
   `7dce426`, plus the package grant `1e99817`. The worker saw RED:
   `FAIL session.blood: no such file`. The orchestrator re-ran the done-check:
