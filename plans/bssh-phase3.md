@@ -560,6 +560,13 @@ app still gate only on the device token, so this card is setup, not enforcement.
   and no stale loopback sentence, exit 0. `grep -nE '100\.[0-9]+\.[0-9]+\.[0-9]+|ts\.net'`
   found no tailnet literal. RED first: both counts were `0` and the stale
   sentence was present.
+- Final verification, 2026-12-25: orchestrator reran the command in Final
+  verification. `blood lint` printed `ok: 0 lint findings`, `scripts/verify-auth`
+  five PASS, `scripts/verify-shells` six PASS, `scripts/verify-pin` six PASS plus
+  `PASS set-pin 6 checks`, the Gradle test and debug assemble printed
+  `BUILD SUCCESSFUL`, `git status -sb` showed a clean `main...origin/main`,
+  exit 0. Every card is ticked above. The Pixel 9 steps below still need the
+  owner.
 
 ## Final verification
 
