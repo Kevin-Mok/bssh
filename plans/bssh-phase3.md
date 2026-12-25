@@ -510,7 +510,7 @@ app still gate only on the device token, so this card is setup, not enforcement.
 - [x] `daemon-auth`
 - [x] `android-token`
 - [x] `android-connect`
-- [ ] `readme-auth`
+- [x] `readme-auth`
 
 ## Evidence
 
@@ -556,6 +556,10 @@ app still gate only on the device token, so this card is setup, not enforcement.
   orchestrator printed two `BUILD SUCCESSFUL`, `BSSH_HOST = "pc.invalid"`,
   `BSSH_HOST = "127.0.0.1"` and `1` for `allowBackup="false"`, exit 0. Only the
   placeholder host appears in the tree.
+- `readme-auth`, 2026-12-25: `e8fc2b4`; the card's Done-check printed `1`, `1`,
+  and no stale loopback sentence, exit 0. `grep -nE '100\.[0-9]+\.[0-9]+\.[0-9]+|ts\.net'`
+  found no tailnet literal. RED first: both counts were `0` and the stale
+  sentence was present.
 
 ## Final verification
 
