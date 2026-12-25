@@ -680,22 +680,37 @@ One worker per card, in this order:
 
 ### Card `readme`
 
-- **Goal**: a visitor to the public repository understands what BSSH is, what
-  works today, and how to build and run it.
-- **Files**: create `README.md`. Forbidden: all other files.
-- **Contract**, in this order: one-paragraph overview under the title;
-  status table with the eight build-order items and their state taken from
-  this plan; requirements (Blood 0.0.22, `clang-19`, fish, bash, nano);
-  build and run commands copied from the cards; a six-line protocol example;
-  a security note that phase 1 listens on loopback only and is not yet safe
-  to expose to a network; a link to `plans/bssh.md`. No license statement.
-  The license is an open decision for the user.
+- **Goal**: the public README shows the finished phase 1 accurately and with
+  real proof.
+- **Files**: edit `README.md`; create `assets/*.png`. Forbidden: all other
+  files.
+- **Contract**: `README.md` already exists, written on 2026-12-24 at the
+  user's request. Re-audit it with the `readme` skill and update it:
+  - tick the status table through `readme`;
+  - add the real PC client commands (`bssh daemon`, `new`, `list`, `pid`,
+    `attach`, `expect`, `send`, `resize`, `signal`, `close`, `shutdown`)
+    and their flags, each verified with `--help` and a live run;
+  - capture two real screenshots into `assets/`:
+    `assets/bssh-list-attach.png` (hero: `bssh list` output beside an attached
+    Fish session mid-command) and `assets/bssh-reattach-same-pid.png` (proof:
+    the same session after detach and reattach, same pid and directory);
+  - keep the opening hook, Tech Stack And Why Chosen and Security sections;
+    change only what the new evidence requires.
+  Capture the real terminal window (`maim`, `scrot` or `scripts/i3-screenshot`
+  when installed) with synthetic-but-real shell content, no tokens and no
+  private paths. A capture that cannot be truthful is reported as
+  `capture: unavailable (<reason>)` and left out.
+- **RED then GREEN**: RED: `grep -c 'assets/' README.md` prints `0` while
+  the client binary exists. GREEN: both images are tracked, referenced
+  relatively, resolve on disk, and the README cites the real client flags.
 - **Done-check**: `grep -c '^## ' README.md` prints at least `6`,
-  `scripts/verify-shells` still exits 0, and a plain
+  `scripts/verify-shells` exits 0, every asset reference resolves
+  (`for p in $(grep -o 'assets/[^)]*' README.md); do test -f "$p" || echo MISSING "$p"; done`
+  prints nothing), and a plain
   `PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc" blood lint`
   exits 0 with no findings. That lint run is the phase 1 gate: every module
   is wired by then, so `unwired_export` must be gone.
-- **Commit**: `docs(readme): describe the phase 1 backend, build and checks`
+- **Commit**: `docs(readme): update the phase 1 client, proof and status`
 
 ## Build order
 
@@ -942,3 +957,13 @@ access fails, stop BSSH and use the existing SSH or Mosh connection.
 - Card `session-registry` was rewritten before its first run: a linear
   `session.Session` cannot leave the registry by value, so the registry
   forwards every call by id and `remove` is the only exit.
+
+2026-12-24, README:
+
+- The user asked for the README immediately and for an update each time a
+  major feature lands. `README.md` was written in this change in the
+  recruiter-first order with the truthful phase 1 status and no screenshots,
+  because no client binary exists yet (capture unavailable). Card `readme`
+  is now the update card: real client commands plus two real screenshots.
+  Every later phase repeats that README update in the commit that lands its
+  feature.
