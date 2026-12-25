@@ -234,4 +234,5 @@ same commit as each card it describes.
 
 ## License
 
-Not chosen yet.
+MIT. See [LICENSE](LICENSE). The vendored Termux terminal libraries keep their
+own Apache-2.0 notice in `android/terminal-emulator/README.md`.

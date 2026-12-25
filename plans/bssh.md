@@ -122,6 +122,25 @@ Decisions:
   previous phase's evidence exists. Phase 1 cards below are complete.
 - Public repository: never commit secrets, tailnet names or addresses,
   device identifiers, or captured terminal output.
+- License: MIT, chosen by the owner on 2026-12-25 (`LICENSE`). The vendored
+  Termux libraries keep their own Apache-2.0 notice.
+
+### Phase 3 decisions settled on 2026-12-25
+
+- Pairing is a token file, not an in-app pairing screen. `bssh pair --name
+  pixel9` writes `~/.config/bssh/devices/pixel9.token` (mode 0600) and a
+  `devices.toml` entry; the owner copies that file to the phone's
+  app-private storage (`adb push` plus `run-as` on a debug build, documented
+  in the README).
+- Every wire request carries the device token. The daemon compares it in
+  constant time and answers `unauthorized` before any session work.
+- A loopback peer counts as authorized, so local control and shutdown keep
+  working without a token, while remote callers must present one.
+- The daemon binds to the Tailscale IPv4 (`tailscale ip -4`). Tailscale's
+  WireGuard carries the encryption; BSSH still uses no Blood TLS.
+- Phase 3 cards, written when the phase starts: `wire-auth`,
+  `device-store`, `pair-cli`, `daemon-auth`, `android-token`,
+  `readme-auth`.
 
 ## Worker rules (read before any card)
 

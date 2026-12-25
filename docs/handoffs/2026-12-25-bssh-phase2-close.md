@@ -30,6 +30,7 @@ Goal: finish BSSH as a Pixel 9 terminal for this PC through verified worker card
 - The daemon is single-threaded: `std.sys.Poll` plus up to eight zero-timeout reads per session per tick.
 - Termux view and emulator are vendored from `v0.118.3` (Apache-2.0) with `JNI` and the stock `TerminalSession` dropped for the socket shim; no local PTY ships.
 - The app creates and attaches its own session; phase 5 adds reconnect.
+- Pairing is a token file copied to the phone's app storage, and the repo is MIT licensed (chosen 2026-12-25).
 
 ## Current State
 - `main` clean, even with `origin/main` at `c59ad5f`. No workers running; daemon and emulator stopped.
@@ -43,7 +44,7 @@ Goal: finish BSSH as a Pixel 9 terminal for this PC through verified worker card
 - DC5 met — offline `:app:testDebugUnitTest :app:assembleDebug` → 46 tests — commit `da7462f`.
 - DC6 open — `scripts/check-android --launch` with no device → exit 2 — run `docs/gboard-check.md` with the phone.
 - DC7 open — no phase 3 card yet — plan phase 3.
-- DC8 open — README says "Not chosen yet" — user decision.
+- DC8 met — `LICENSE` is MIT and README links it — this commit.
 - Failure: duplicate bring children — Attempts 2 — Last `b853334` — Changed: bring killed 23:25 — Retry: never.
 
 ## Artifacts
@@ -60,5 +61,5 @@ Goal: finish BSSH as a Pixel 9 terminal for this PC through verified worker card
 ## Ordered Next Actions
 1. Owner: user — Action: attach the Pixel 9, run `adb devices` — Expected: one device — Stop if: none attached.
 2. Owner: next agent — Action: `scripts/check-android --build`, then `--install`, `--reverse`, `--launch`, then `docs/gboard-check.md` steps — Expected: Observed columns filled, commits once — Stop if: the phone shows no terminal.
-3. Owner: planner — Action: write phase 3 cards in `plans/bssh.md` (Tailscale-only bind, pairing token store, device approval, authenticated shutdown) after the pairing-flow answer — Expected: decision-complete cards — Stop if: the flow is undecided.
-4. Owner: user — Action: answer the license question — Expected: a license in `README.md` — Stop if: undecided.
+3. Owner: planner — Action: write phase 3 cards in `plans/bssh.md` (`wire-auth`, `device-store`, `pair-cli`, `daemon-auth`, `android-token`, `readme-auth`) per the settled token-file decisions — Expected: decision-complete cards — Stop if: the auth rules are unclear.
+4. Owner: user — Action: attach the Pixel 9 for DC6 when convenient — Expected: one `adb devices` entry — Stop if: none attached.
