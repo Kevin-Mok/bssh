@@ -504,7 +504,7 @@ app still gate only on the device token, so this card is setup, not enforcement.
 ## Progress
 
 - [x] `pin-setup`
-- [ ] `wire-auth`
+- [x] `wire-auth`
 - [ ] `device-store`
 - [ ] `pair-cli`
 - [ ] `daemon-auth`
@@ -529,6 +529,9 @@ app still gate only on the device token, so this card is setup, not enforcement.
 - `pin-setup`, 2026-12-25: the owner ran `scripts/set-pin` for real. The default
   `~/.config/bssh/pin` is mode 0600, 5 bytes, matching `^[0-9]{4}$`; the value
   was not read back into the transcript.
+- `wire-auth`, 2026-12-25: `40ed659`; `scripts/check wire.blood 14` printed
+  `PASS wire.blood 14 tests`, exit 0. RED first: `unbound_name: auth_of`. Both
+  new tests read the contract's lines and `decode_request` stays unchanged.
 
 ## Final verification
 
