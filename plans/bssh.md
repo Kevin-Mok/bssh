@@ -163,7 +163,7 @@ One worker per card, in this order:
 - [x] `shell-config`
 - [x] `pty-session`
 - [x] `session-registry`
-- [ ] `wire-protocol`
+- [x] `wire-protocol`
 - [ ] `daemon`
 - [ ] `cli-client`
 - [ ] `shell-compat-verify`
@@ -793,6 +793,26 @@ command, result.
     so callers ask `alive` first.
   - Internally the registry is `Vec<Option<session.Session>>`. Slots only
     grow, so an id is never reused, and a removed slot stays empty.
+- 2026-12-24, `wire-protocol`, commit `89c519e`. The worker saw RED:
+  `FAIL wire.blood: no such file`. The orchestrator re-ran the done-check:
+  `scripts/check wire.blood 8` printed `PASS wire.blood 12 tests`, exit 0.
+  `registry.blood` (7), `session.blood` (8), `config.blood` (7) and
+  `main.blood` (1) still print PASS. The commit holds only `wire.blood` and
+  `wire_tests.blood`. Four of the twelve tests compare whole lines byte for
+  byte.
+
+  Ratified deviations:
+
+  - `ERROR_CODES` is `[str; 5]`. A `[str]` constant cannot hold string
+    views.
+  - `Request` and `Event` `data` fields and `decode_data` use `Vec<u8>`;
+    a bare `[u8]` return cannot own its bytes.
+  - Decoding derives JSON on a private mirror type tagged by `type`. An
+    unknown extra key is skipped; a missing or wrongly typed field fails
+    with `bad_request`.
+  - `client` is limited to 1 to 32 bytes.
+  - `session.list` output depends on `registry.Info` field order, so card
+    `daemon` must not reorder or add `Info` fields.
 - 2026-12-24, `pty-session`, card commit `b0f2873`, perf follow-up
   `7dce426`, plus the package grant `1e99817`. The worker saw RED:
   `FAIL session.blood: no such file`. The orchestrator re-ran the done-check:
