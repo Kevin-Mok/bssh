@@ -1,0 +1,760 @@
+# BSSH — Pixel 9 remote terminal
+
+BSSH turns a Pixel 9 into a terminal for a Linux PC over mobile data. This
+plan is the implementation record: it holds the scope, the settled decisions,
+the worker cards for each build phase, and the evidence collected as each card
+passes. Workers run one card at a time in order; the orchestrator verifies
+every card, updates this file, and pushes.
+
+## Purpose and observable outcome
+
+Use a Pixel 9 over mobile data to start persistent Fish sessions on the PC,
+control existing Kitty windows and reconnect after network changes. Build
+the terminal around a Unix pseudoterminal (PTY) so a future shell written
+in Blood can replace Fish without rebuilding the Android app.
+
+## Architecture and decisions
+
+| Component | Plan |
+| --- | --- |
+| Android client | Kotlin with a modified [Termux terminal view](https://github.com/termux/termux-app) |
+| PC server | [Blood](https://github.com/anomalyco/blood) manages PTYs and persistent sessions |
+| Connection | Tailscale with [Mosh](https://github.com/mobile-shell/mosh)-style roaming and reconnection implemented in Blood |
+| Shell | Fish by default, Bash for compatibility tests, a future Blood shell when available |
+| Desktop | Kitty remote control for existing windows, identified by their i3 titles |
+
+### Shell compatibility
+
+Configure the executable and arguments on the PC. Launch each new shell
+on its own PTY with the session's working directory, environment and terminal
+dimensions. Keep the running process when the phone disconnects or the
+default shell changes. Different shells can run side by side.
+
+Pass terminal input, output and resize events through the same interface for
+every shell. Support ANSI/VT escape sequences, signals and job control.
+Leave prompt rendering, command completion and history to the shell.
+
+The Blood shell is a separate project and has not started. Once it supports
+an interactive Unix PTY, install it on the PC and change the configured
+executable for new sessions. Keep the Android client and transport unchanged.
+
+## Interface and access
+
+- Use a minimal black theme inspired by ChatGPT desktop and GitHub. Group
+  new shells and existing Kitty windows in a collapsible sidebar with live titles.
+- Support Gboard suggestions, autocorrect and swipe typing. Keep composing
+  text local until committed and preserve terminal shortcuts.
+- Show six PIN slots and allow submission after four digits. Require the
+  device credential as well as the PIN.
+- Bind BSSH only to Tailscale. Approve the Pixel 9 from the PC and reject
+  other devices, including other members of the same tailnet.
+- Allow local and authenticated remote shutdown of BSSH. Keep the existing
+  public SSH and Mosh access unchanged. The Pixel restriction applies only to BSSH.
+
+## Assumptions and settled decisions
+
+Facts checked on this PC on 2026-12-24:
+
+- Blood 0.0.22 is installed at `~/.blood/bin/blood`. It is not on PATH in
+  non-interactive shells, so every Blood command sets `PATH` and `BLOOD_CC`
+  (see Worker rules). `clang-19` is at `/usr/bin/clang-19`.
+- `blood test` ends with a summary line such as
+  `ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0`.
+- The first-party Blood package `pty` compiles one C source file, so Blood
+  requires an explicit approval: `blood pkg add pty --allow-ffi`. The plan
+  depends on PTYs, so this dependency is accepted. It is the only FFI
+  dependency this project allows without a new entry here.
+- Verified `pty` signatures (`~/.blood/toolchains/v0.0.22/share/skill/pkg.sig`):
+  `pty.Pty.spawn(program: str, args: [str], options: SpawnOptions) -> Pty`,
+  `pty.SpawnOptions { cwd: str, env: EnvPolicy, size: WinSize }`,
+  `pty.EnvPolicy { Inherit, Overlay(Vec<(str, str)>), Clear(Vec<(str, str)>) }`,
+  `pty.WinSize.new(rows: u16, cols: u16)`, and on `Pty`: `read_some`,
+  `read_within`, `write_all`, `resize`, `signal`, `try_wait`, `is_eof`,
+  `wait_handle`, `process_id`, `close`, `kill_and_close`.
+  `pty.Signal { Hangup, Interrupt, Quit, Terminate, Kill }`.
+  `pty.ExitStatus { Exited(u32), Signaled(u32), Unknown }`.
+- Android SDK is at `/home/kevin/Android/Sdk` (platform android-36,
+  build-tools 35.0.0 to 36.1.0, NDK 27.1), JDK 17, Gradle wrapper 8.14.3
+  cached. kitty 0.49.2, tailscale 1.106.6, i3, mosh, fish 3.7.0, bash, vim
+  and nano are installed. No adb device was attached.
+
+Decisions:
+
+- Blood version is pinned to toolchain 0.0.22. Blood is pre-alpha with no
+  compatibility promise, so upgrading the toolchain is a separate decision.
+- All Blood code is one package at the repository root (`package.blood`,
+  name `bssh`). The Android app will live in `android/`.
+- The wire protocol is newline-delimited UTF-8 JSON. Every request carries
+  `id`; every response repeats it. The contract is in card `wire-protocol`.
+- Phase 1 listens on loopback TCP only (`127.0.0.1:2718`). Until phase 3
+  adds pairing, any local process can open shells as the user who runs the
+  daemon. Those processes can already run as that user, so this adds no
+  privilege, but it does mean phase 1 must not be exposed beyond loopback.
+- Transport security (phase 3): BSSH binds only to the Tailscale address and
+  relies on Tailscale's WireGuard encryption. BSSH does not use Blood's TLS
+  or cryptography, which Blood documents as unaudited and not for production.
+- The daemon re-reads the config file on every `session.new`, so a changed
+  default shell affects only new sessions. The listen address is read once at
+  startup.
+- Each build phase's cards are written when that phase starts, after the
+  previous phase's evidence exists. Phase 1 cards below are complete.
+- Public repository: never commit secrets, tailnet names or addresses,
+  device identifiers, or captured terminal output.
+
+## Worker rules (read before any card)
+
+- You are one card. Do only your card. Do not edit `plans/bssh.md` or any
+  file outside your card's Files list.
+- Run from the repository root. Every Blood command needs this environment:
+
+  ```bash
+  export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc"
+  ```
+
+- Read `~/.blood/toolchains/v0.0.22/share/skill/SKILL.md` before writing
+  Blood code. `blood guide`, `blood guide std` and `blood guide list` explain
+  syntax. Search `share/skill/std.sig` and `share/skill/pkg.sig` with `rg`
+  for exact signatures instead of guessing.
+- Write the test first and see it fail (RED). Then implement until it passes
+  (GREEN). Put both outputs in your report.
+- Run your card's done-check. It must pass before you commit.
+- Commit only your owned paths:
+
+  ```bash
+  git add <your files> && git commit -m "<your card's commit subject>" -- <your files>
+  ```
+
+  Never use `git add -A` or `git commit -a`. Never push. The orchestrator
+  pushes.
+- No sudo, no system package installs, no publishing. If your card needs
+  one, stop and report it.
+- Your final message is the report: status (PASS or FAIL), files changed,
+  commands with exit codes, RED and GREEN output, risks.
+
+## Phase 1 cards: Blood PTY backend
+
+Run in this order: `project-scaffold`, `shell-config`, `pty-session`,
+`session-registry`, `wire-protocol`, `daemon`, `cli-client`,
+`shell-compat-verify`, `readme`. One worker per card.
+
+### Card `project-scaffold`
+
+- **Goal**: `scripts/check main.blood 1` passes, `build/bsshd` builds with the
+  `pty` dependency, and `./build/bsshd --version` prints `bsshd 0.1.0`.
+- **Files**: create `package.blood`, `main.blood`, `scripts/cc`,
+  `scripts/check`. Forbidden: everything else, including `plans/bssh.md` and
+  `.gitignore`.
+- **Contract**:
+  - Package name `bssh`, version `0.1.0`, toolchain `0.0.22`, entry
+    `bssh.main`, dependency `pty` with `allow_ffi: true` (run
+    `blood pkg add pty --allow-ffi`, then read `package.blood` and the lock
+    file it writes; commit both).
+  - `scripts/cc` (executable):
+
+    ```sh
+    #!/bin/sh
+    # C compiler for Blood: Clang 19 or later. Override with BSSH_CLANG=/path/to/clang.
+    for c in "${BSSH_CLANG:-}" clang-19 clang-20 clang-21 clang; do
+      [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && { exec "$c" "$@"; }
+    done
+    echo "scripts/cc: no Clang found. Run: sudo apt install clang-19 lld-19" >&2
+    exit 127
+    ```
+
+  - `scripts/check` (executable) is the done-check runner for every later
+    card. It type-checks the package, lints one file, runs that file's tests,
+    and exits 0 only when at least MIN_TESTS passed:
+
+    ```bash
+    #!/usr/bin/env bash
+    # Done-check for one source file: type-check, lint, then run its tests.
+    set -uo pipefail
+    usage() { echo "usage: scripts/check FILE.blood MIN_TESTS   (runs FILE_tests.blood; exit 0 only on PASS)"; }
+    case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+    [ $# -eq 2 ] && [[ $2 =~ ^[0-9]+$ ]] || { usage >&2; exit 2; }
+    cd "$(dirname "$0")/.." || exit 2
+    export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="${BLOOD_CC:-$PWD/scripts/cc}"
+    file=$1 min=$2 tests="${1%.blood}_tests.blood"
+    fail() { echo "FAIL $file: $1"; exit 1; }
+    [ -f "$file" ] || fail "no such file"
+    [ -f "$tests" ] || fail "no test file $tests"
+    blood check || fail "blood check"
+    lint=$(blood lint "$file" 2>&1) || { printf '%s\n' "$lint"; fail "blood lint"; }
+    out=$(timeout 300 blood test "$tests" 2>&1); rc=$?
+    printf '%s\n' "$out" | tail -40
+    [ $rc -eq 0 ] || fail "blood test exit $rc"
+    passed=$(printf '%s\n' "$out" | grep -oE 'passed=[0-9]+' | tail -1 | cut -d= -f2)
+    [ "${passed:-0}" -ge "$min" ] || fail "${passed:-0} tests passed, need $min"
+    echo "PASS $file $passed tests"
+    ```
+
+  - `main.blood` declares `pub const VERSION = "0.1.0"` and `pub fn main`.
+    With no arguments `main` prints `bsshd 0.1.0` and exits 0. This is a
+    placeholder that card `daemon` replaces.
+  - Test files follow the sibling-project convention: `NAME.blood` holds the
+    code, `NAME_tests.blood` holds its tests.
+- **RED then GREEN**: write `main_tests.blood` asserting the version string
+  equals `"0.1.0"`. RED: `scripts/check main.blood 1` fails because
+  `main.blood` has no `VERSION`. GREEN: it prints `PASS main.blood 1 tests`.
+- **Done-check** (commands after the first are unverified until first run):
+
+  ```bash
+  scripts/check main.blood 1
+  export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc"; blood build bssh.main -o build/bsshd; ./build/bsshd --version
+  ```
+
+  Expected: `PASS main.blood 1 tests`, exit 0, then `bsshd 0.1.0`.
+- **Commit**: `chore(scaffold): add Blood package, pty dependency and check scripts`
+- **Report**: status, files, commands with exit codes, the exact `blood pkg
+  add` output, and the real entry syntax Blood required for `bssh.main`.
+
+### Card `shell-config`
+
+- **Goal**: the daemon can load `~/.config/bssh/config.toml` and turn a
+  session request into an exact launch specification, with request values
+  overriding config values.
+- **Files**: create `config.blood`, `config_tests.blood`. Forbidden: all
+  other files.
+- **Contract**:
+
+  ```blood
+  pub struct ShellConfig { pub program: str, pub args: Vec<str> }
+  pub struct Config { pub shell: ShellConfig, pub env: Vec<(str, str)>, pub listen: str, pub startup_cwd: str }
+  pub struct SessionRequest { pub program: str, pub args: Vec<str>, pub cwd: str, pub env: Vec<(str, str)>, pub rows: u16, pub cols: u16 }
+  pub struct LaunchSpec { pub program: str, pub args: Vec<str>, pub cwd: str, pub env: Vec<(str, str)>, pub rows: u16, pub cols: u16 }
+  pub enum Error { Parse { line: u64, message: str }, Invalid { field: str, message: str } }
+  pub fn defaults() -> Config
+  pub fn load(path: str) -> Config          // a missing file returns defaults()
+  pub fn resolve(c: Config, r: SessionRequest) -> LaunchSpec
+  ```
+
+  Namespace is `bssh.config`; adjust syntax to the skill, keep the names.
+  Config file format (TOML, parsed with the `toml` package):
+
+  ```toml
+  # ~/.config/bssh/config.toml
+  default_shell = ["/usr/bin/fish"]   # argv: program, then its arguments
+  listen = "127.0.0.1:2718"           # read once at daemon startup
+  startup_cwd = ""                    # "" means $HOME
+  term = "xterm-256color"             # TERM for new sessions
+
+  [env]                               # overlay applied to every new session
+  ```
+
+  `defaults()` returns that exact content with an empty `env`.
+  `resolve` rules, in order:
+  1. `program` and `args` come from the request when `program` is not empty,
+     otherwise from `config.shell`.
+  2. `program` must start with `/`. Otherwise fail with
+     `Invalid { field: "program", message: "program must be an absolute path" }`.
+  3. `cwd` is the request value, else `config.startup_cwd` when not empty,
+     else `$HOME` (`std.os.env("HOME")`).
+  4. `env` is `config.env` followed by `TERM=<config term>` followed by the
+     request env. Later entries win.
+  5. `rows` and `cols` come from the request and must be at least 1. Otherwise
+     fail with `Invalid { field: "rows" }` or `Invalid { field: "cols" }`.
+- **RED then GREEN**: write these tests first. RED: `scripts/check
+  config.blood 7` fails because `config.blood` does not exist. GREEN:
+  `PASS config.blood 7 tests`.
+  1. `load` of a path that does not exist returns the defaults.
+  2. `load` parses every field of the file above, with `[env] BSSH_T = "x"`.
+  3. A file with `default_shell = [` fails with `Parse` and the line number.
+  4. `resolve` fails with `Invalid` for `program = "fish"`.
+  5. A request with `program = "/usr/bin/bash"` wins over the config shell.
+  6. A request env entry with the same name as a config entry wins.
+  7. `rows = 0` fails with `Invalid { field: "rows" }`.
+- **Done-check**: `scripts/check config.blood 7`. Expected
+  `PASS config.blood 7 tests`, exit 0.
+- **Commit**: `feat(config): load shell launch config and resolve session requests`
+
+### Card `pty-session`
+
+- **Goal**: one type owns a PTY shell and its recent output, and supports
+  input, output, resize, signals and clean close for any shell.
+- **Files**: create `session.blood`, `session_tests.blood`. Forbidden: all
+  other files.
+- **Contract** (namespace `bssh.session`):
+
+  ```blood
+  pub struct Session { /* owns pty.Pty, LaunchSpec, output history */ }
+  pub struct Chunk { pub seq: u64, pub data: std.bytes.Bytes }
+  pub enum Error { Spawn { program: str, message: str }, Io { message: str } }
+  pub fn spawn(spec: config.LaunchSpec) -> Session
+  pub fn pid(s: Session) -> u64
+  pub fn spec(s: Session) -> config.LaunchSpec
+  pub fn size(s: Session) -> (u16, u16)                 // rows, cols
+  pub fn write(s: mut Session, bytes: [u8]) -> u64       // bytes written
+  pub fn read(s: mut Session, timeout_ms: u32) -> u64     // bytes read into history; 0 when nothing arrived
+  pub fn resize(s: Session, rows: u16, cols: u16)
+  pub fn signal(s: mut Session, sig: pty.Signal)
+  pub fn status(s: mut Session) -> Option<pty.ExitStatus>
+  pub fn close_hup(s: mut Session) -> pty.ExitStatus     // Hangup, then close
+  pub fn close_kill(s: mut Session) -> pty.ExitStatus    // kill_and_close
+  pub fn last_seq(s: Session) -> u64                     // 0 when history is empty
+  pub fn first_seq(s: Session) -> u64                    // seq of the oldest kept chunk
+  pub fn replay(s: Session, since: u64) -> Vec<Chunk>    // chunks with seq > since, oldest first
+  ```
+
+  Functions that touch the PTY fail with `session.Error`.
+  `spawn` uses `pty.SpawnOptions` with `cwd`, `env:
+  pty.EnvPolicy.Overlay(spec.env)` and `size: pty.WinSize.new(rows, cols)`.
+  Every `read` appends one chunk to the history with `seq = last_seq + 1`.
+  History keeps at most 4 MiB per session and drops the oldest chunks first.
+  `resize` also updates the size that `size` returns.
+- **RED then GREEN**: RED: `scripts/check session.blood 6` fails because
+  `session.blood` does not exist. GREEN: `PASS session.blood 6 tests`. All
+  tests use real PTYs with `/bin/sh`.
+  1. `sh -c "printf hello"`: `read` collects output containing `hello`.
+  2. `cwd = "/tmp"` and `sh -c "pwd"`: output contains `/tmp`.
+  3. Env overlay `BSSH_T = "ok"` and `sh -c "echo $BSSH_T"`: output contains
+     `ok`.
+  4. Start `sh -i`, `write "echo $((1+1))\r"`: output contains `2`.
+  5. Spawn `sh -i` at 24x80, `resize 7 33`, then `write "stty size\r"`:
+     output contains `7 33` (rows, then cols).
+  6. `sh -c "exit 3"`: `status` returns `Exited(3)`.
+  7. After test 1, `replay 0` returns chunks whose joined bytes contain
+     `hello`, and the last chunk's `seq` equals `last_seq`.
+- **Done-check**: `scripts/check session.blood 6`. Expected
+  `PASS session.blood 6 tests`, exit 0.
+- **Commit**: `feat(session): wrap the Blood pty with resize, signals and output history`
+
+### Card `session-registry`
+
+- **Goal**: sessions outlive the connection that created them and can be
+  found, listed and removed by id.
+- **Files**: create `registry.blood`, `registry_tests.blood`. Forbidden: all
+  other files.
+- **Contract** (namespace `bssh.registry`):
+
+  ```blood
+  pub struct Registry { /* sessions keyed by id */ }
+  pub struct Info { pub id: str, pub pid: u64, pub program: str, pub cwd: str, pub rows: u16, pub cols: u16, pub alive: bool }
+  pub fn new() -> Registry
+  pub fn insert(r: mut Registry, s: session.Session) -> str   // "s1", "s2", ... never reused in one daemon run
+  pub fn get(r: mut Registry, id: str) -> Option<session.Session>
+  pub fn list(r: mut Registry) -> Vec<Info>
+  pub fn remove(r: mut Registry, id: str) -> Option<session.Session>
+  pub fn len(r: Registry) -> u64
+  ```
+
+  `list` reports `alive = false` once the PTY has exited. A session stays
+  listed after it exits until `remove`.
+- **RED then GREEN**: RED: `scripts/check registry.blood 5` fails because
+  `registry.blood` does not exist. GREEN: `PASS registry.blood 5 tests`.
+  1. Two inserts return `s1` then `s2`.
+  2. `get "s9"` returns none.
+  3. A session running `sh -c "exit 0"` is listed with `alive = false` after
+     it exits.
+  4. `/bin/sh` and `/bin/bash` run side by side; `list` shows both programs.
+  5. `remove "s1"` returns that session and it is gone from `list`.
+- **Done-check**: `scripts/check registry.blood 5`. Expected
+  `PASS registry.blood 5 tests`, exit 0.
+- **Commit**: `feat(registry): keep sessions alive across client connections`
+
+### Card `wire-protocol`
+
+- **Goal**: every message between client and daemon has one exact JSON form
+  that both sides encode and decode.
+- **Files**: create `wire.blood`, `wire_tests.blood`. Forbidden: all other
+  files.
+- **Contract** (namespace `bssh.wire`). One JSON object per line, UTF-8.
+  Bytes travel as base64 in `data`. Requests:
+
+  ```json
+  {"id":1,"type":"session.new","program":"/usr/bin/fish","args":[],"cwd":"","env":{},"rows":24,"cols":80}
+  {"id":2,"type":"session.input","session":"s1","client":"c1","seq":1,"data":"aGVsbG8="}
+  {"id":3,"type":"session.resize","session":"s1","rows":33,"cols":100}
+  {"id":4,"type":"session.signal","session":"s1","signal":"INT"}
+  {"id":5,"type":"session.list"}
+  {"id":6,"type":"session.attach","session":"s1","client":"c1","since":0}
+  {"id":7,"type":"session.detach","session":"s1"}
+  {"id":8,"type":"session.close","session":"s1","kill":false}
+  {"id":9,"type":"server.shutdown"}
+  ```
+
+  Responses:
+
+  ```json
+  {"id":1,"ok":true,"session":"s1","pid":4242}
+  {"id":2,"ok":true,"applied":1}
+  {"id":3,"ok":true}
+  {"id":5,"ok":true,"sessions":[{"id":"s1","pid":4242,"program":"/usr/bin/fish","cwd":"/home/kevin","rows":24,"cols":80,"alive":true}]}
+  {"id":9,"ok":true}
+  {"id":7,"ok":false,"error":"unknown_session","message":"no session s9"}
+  ```
+
+  Events (daemon to client, no `id`):
+
+  ```json
+  {"type":"replay","session":"s1","from_seq":12,"dropped":3}
+  {"type":"output","session":"s1","seq":13,"data":"aGVsbG8="}
+  {"type":"exited","session":"s1","code":0,"signal":null}
+  ```
+
+  ```blood
+  pub enum Request { SessionNew { id: u64, program: str, args: Vec<str>, cwd: str, env: Vec<(str, str)>, rows: u16, cols: u16 }, SessionInput { id: u64, session: str, client: str, seq: u64, data: [u8] }, SessionResize { id: u64, session: str, rows: u16, cols: u16 }, SessionSignal { id: u64, session: str, signal: Signal }, SessionList { id: u64 }, SessionAttach { id: u64, session: str, client: str, since: u64 }, SessionDetach { id: u64, session: str }, SessionClose { id: u64, session: str, kill: bool }, ServerShutdown { id: u64 } }
+  pub enum Signal { Int, Term, Hup, Quit, Kill }     // wire names INT, TERM, HUP, QUIT, KILL
+  pub enum Event { Replay { session: str, from_seq: u64, dropped: u64 }, Output { session: str, seq: u64, data: [u8] }, Exited { session: str, code: Option<u32>, signal: Option<u32> } }
+  pub const ERROR_CODES: [str] = ["bad_request", "unknown_session", "spawn_failed", "unauthorized", "unsupported"]
+  pub fn decode_request(line: str) -> Result<Request, str>     // Err holds the error code
+  pub fn encode_ok(id: u64, session: Option<str>, pid: Option<u64>, applied: Option<u64>, sessions: Option<Vec<registry.Info>>) -> str
+  pub fn encode_event(e: Event) -> str
+  pub fn encode_error(id: u64, code: str, message: str) -> str
+  pub fn encode_data(bytes: [u8]) -> str
+  pub fn decode_data(text: str) -> Option<[u8]>
+  ```
+
+  Defaults when a field is absent: `args` `[]`, `cwd` `""`, `env` `{}`,
+  `rows` 24, `cols` 80, `since` 0, `kill` false. `id` and `type` are
+  required. `client` is required and must be 1 to 32 characters long.
+  An unknown `type`, a wrong signal name, or a bad field type fails with
+  `bad_request`. Encoders produce one line with no newline.
+- **RED then GREEN**: RED: `scripts/check wire.blood 8` fails because
+  `wire.blood` does not exist. GREEN: `PASS wire.blood 8 tests`.
+  1. Each of the nine requests decodes with the expected values.
+  2. `encode_data` then `decode_data` round-trips the bytes `0x00`, `0x0a`,
+     `0x1b`, `0xff`.
+  3. An unknown `type` fails with `bad_request`.
+  4. A request without `id` fails with `bad_request`.
+  5. `signal: "STOP"` fails with `bad_request`.
+  6. `encode_error 7 "unknown_session" "no session s9"` equals the example
+     line byte for byte.
+  7. `encode_event` of `Output` with `hello` equals
+     `{"type":"output","session":"s1","seq":13,"data":"aGVsbG8="}`.
+  8. `session.attach` with an empty `client` fails with `bad_request`.
+- **Done-check**: `scripts/check wire.blood 8`. Expected
+  `PASS wire.blood 8 tests`, exit 0.
+- **Commit**: `feat(wire): define the JSON line protocol`
+
+### Card `daemon`
+
+- **Goal**: `build/bsshd` serves sessions over loopback, sessions survive a
+  client disconnect, and `server.shutdown` stops it cleanly.
+- **Files**: edit `main.blood`; create `daemon.blood`, `daemon_tests.blood`.
+  Forbidden: all other files.
+- **Contract** (namespace `bssh.daemon`):
+
+  ```blood
+  pub struct Options { pub config_path: str, pub listen: str }
+  pub fn run(opts: Options) -> u8            // blocks; returns the exit code
+  pub fn serve_on(listener_fd: i32, config_path: str) -> u8   // test entry on an existing loopback listener
+  ```
+
+  Command line: `bsshd [--config PATH] [--listen ADDR:PORT] [--version]`.
+  `--config` defaults to `$BSSH_CONFIG`, else
+  `$HOME/.config/bssh/config.toml`. `--listen` overrides the config value.
+  Exit codes: 0 after `server.shutdown`, SIGTERM or SIGINT; 1 for a runtime
+  error, printed to stderr; 2 for a usage error. `--version` prints
+  `bsshd 0.1.0`.
+  Behaviour:
+  1. Listen on TCP `listen`. Never bind `0.0.0.0`.
+  2. Per connection: read one line at a time, apply each request, write one
+     response line. A closed connection never closes a session.
+  3. `session.new` re-reads the config file with `config.load`, resolves the
+     request, spawns, inserts into the registry, and answers with the id and
+     pid. A spawn failure answers `spawn_failed`.
+  4. One reader per live session pumps PTY output into the session history
+     and sends `Output` events to every connection attached to it.
+  5. `session.attach` sends `Replay` (when `since` is below the oldest kept
+     chunk, with `dropped` = chunks lost), then live `Output`, then `Exited`.
+     It ends on `session.detach` or when the connection closes.
+  6. `session.input` is applied once per `client` and `seq`: keep the last
+     applied `seq` for each `(session, client)` pair. A `seq` at or below it
+     is answered with the stored `applied` value and not written.
+  7. `session.close` with `kill = false` calls `close_hup`; `kill = true`
+     calls `close_kill`.
+  8. An unknown session answers `unknown_session`.
+  9. `server.shutdown` answers ok, hangs up every session, stops the
+     listener, and returns 0.
+  10. Log one line per event to stderr: `bsshd listening on ADDR:PORT`,
+      `bsshd session sN started pid=P`, `bsshd session sN exited`,
+      `bsshd shutdown`.
+- **RED then GREEN**: RED: `scripts/check daemon.blood 5` fails because
+  `daemon.blood` does not exist. GREEN: `PASS daemon.blood 5 tests`. Tests
+  use a loopback listener on an ephemeral port, never a fixed port.
+  1. `session.new` for `/bin/sh` answers `ok` with `session` `s1` and a pid
+     above 0.
+  2. `session.list` shows that session with `alive = true`.
+  3. `session.input` of `echo hi\r`, then `session.attach` from 0, receives
+     `Output` data containing `hi`.
+  4. The same `session.input` `seq` sent twice answers the same `applied`
+     value, and `echo x\r` appears once in the output.
+  5. `session.close` with `kill = true` produces an `Exited` event.
+- **Done-check**:
+
+  ```bash
+  scripts/check daemon.blood 5
+  export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc"; blood build bssh.main -o build/bsshd; ./build/bsshd --version
+  ```
+
+  Expected `PASS daemon.blood 5 tests`, then `bsshd 0.1.0`.
+- **Commit**: `feat(daemon): serve persistent sessions over a loopback JSON line socket`
+
+### Card `cli-client`
+
+- **Goal**: `build/bssh` gives a person or a script full control of the
+  daemon from the PC, and `bssh attach` feels like a local terminal.
+- **Files**: create `cli.blood`, `cli_tests.blood`, `attach.blood`,
+  `attach_tests.blood`. Forbidden: all other files.
+- **Contract** (namespaces `bssh.cli` and `bssh.attach`). Build the client
+  with `blood build bssh.client_main -o build/bssh`; if Blood needs another
+  entry form, follow the skill and keep the output path.
+  Global flags come before the subcommand: `--server ADDR:PORT` (default
+  `$BSSH_SERVER`, else `127.0.0.1:2718`), `--version` prints `bssh 0.1.0`.
+  Exit codes: 0 success, 1 failure with the daemon's error line on stderr,
+  2 usage.
+
+  | Command | Behaviour | stdout on success |
+  | --- | --- | --- |
+  | `daemon [--config PATH] [--listen ADDR:PORT]` | Runs `daemon.run` in the foreground. | daemon logs on stderr |
+  | `new [--shell PROGRAM] [--arg ARG]... [--cwd DIR] [--rows R] [--cols C] [--env K=V]...` | `session.new`; omitted values go to the daemon empty. | the session id |
+  | `list` | `session.list`. | one line per session: id, tab, `pid=N`, tab, `alive` or `exited`, tab, program, tab, cwd, tab, `ROWSxCOLS` |
+  | `pid ID` | Prints the pid of session ID. | the pid |
+  | `attach ID [--since N]` | Raw-mode terminal, see below. | PTY output |
+  | `expect ID TEXT [--since N] [--timeout SECS]` | Attaches without raw mode, decodes output, succeeds when TEXT appears. | `seq=<last output seq>` |
+  | `send ID TEXT [--newline]` | `session.input` with TEXT as UTF-8 bytes; `--newline` appends `\r`. | `applied=<seq>` |
+  | `resize ID ROWS COLS` | `session.resize`. | nothing |
+  | `signal ID INT\|TERM\|HUP\|QUIT\|KILL` | `session.signal`. | nothing |
+  | `close ID [--kill]` | `session.close`. | nothing |
+  | `shutdown` | `server.shutdown`. | nothing |
+
+  `expect` starts from `since` (default 0) and matches text that arrives
+  after it attaches. `--timeout` defaults to 10 seconds. On timeout it exits
+  1 and prints the last 500 decoded characters to stderr.
+  `attach` behaviour:
+  1. Save the terminal mode, switch to raw mode, and always restore it on
+     exit. Use the `terminal` package for the mode.
+  2. Generate `client` once per invocation: `a` plus 16 lowercase hex
+     characters from a random source.
+  3. Forward stdin bytes as `session.input` with `seq` starting at 1. Byte
+     `0x1c` (Ctrl-\\) is the detach key: it is never forwarded. On detach,
+     send `session.detach` and exit 0 without touching the session.
+  4. Write every `Output` event's bytes to stdout.
+  5. On `Exited`, exit 0.
+  6. On a lost connection, retry every second with `since` = last received
+     seq + 1, until detach or end of stdin.
+  ```blood
+  pub enum Command { Daemon { config_path: str, listen: str }, New { program: str, args: Vec<str>, cwd: str, rows: u16, cols: u16, env: Vec<(str, str)> }, List, Pid { session: str }, Attach { session: str, since: u64 }, Expect { session: str, text: str, since: u64, timeout_s: u32 }, Send { session: str, text: str, newline: bool }, Resize { session: str, rows: u16, cols: u16 }, Signal { session: str, signal: wire.Signal }, Close { session: str, kill: bool }, Shutdown }
+  pub fn parse(server: str, args: Vec<str>) -> Result<Command, str>        // Err is the usage text
+  pub fn client_id() -> str
+  pub fn split_detach(bytes: [u8]) -> (u64, bool)    // bytes before 0x1c, and whether 0x1c was present
+  ```
+- **RED then GREEN**: RED: `scripts/check cli.blood 8` and
+  `scripts/check attach.blood 3` fail because the files do not exist. GREEN:
+  `PASS cli.blood 8 tests` and `PASS attach.blood 3 tests`.
+  cli tests: `new` with every flag parses; `new` without flags gives empty
+  program and args; `list` parses; `attach s1 --since 5` parses; `send s1 hi
+  --newline` parses; `expect` gets timeout 10 by default; `signal s9 STOP`
+  is a usage error; an unknown command is a usage error;
+  `--server localhost:2000 list` parses with that server.
+  attach tests: `client_id` is 17 characters and starts with `a`;
+  `split_detach` on `[0x61, 0x1c, 0x62]` returns `(1, true)`; `split_detach`
+  on `[0x61, 0x62]` returns `(2, false)`.
+- **Done-check**:
+
+  ```bash
+  scripts/check cli.blood 8 && scripts/check attach.blood 3
+  export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc"; blood build bssh.client_main -o build/bssh; ./build/bssh --version
+  ```
+
+  Expected two PASS lines, then `bssh 0.1.0`.
+- **Commit**: `feat(cli): add the bssh client with attach, expect and session controls`
+
+### Card `shell-compat-verify`
+
+- **Goal**: one script proves the first three rows of the Verification table
+  for both Fish and Bash, and exits 0 only when all of them pass.
+- **Files**: create `scripts/verify-shells` (executable), `docs/shell-compat.md`.
+  Forbidden: all other files.
+- **Contract**: `scripts/verify-shells` runs from the repository root, uses
+  `build/bssh`, and needs no sudo. It never touches the user's real config:
+  it writes its own config in a temporary directory and removes it on exit.
+  Shell order: `/usr/bin/fish`, then `/usr/bin/bash`.
+  1. Build the client and daemon. Pick a free loopback port. Start
+     `build/bssh daemon --config TMP/config.toml --listen 127.0.0.1:PORT`
+     in the background and wait until `build/bssh list` exits 0.
+  2. Row 1. Write the config with `default_shell = ["/usr/bin/fish"]`.
+     `new` gives A. `send A 'echo SHELL=$0\r'`, then `expect A SHELL=fish`.
+     Record the pid with `pid A`. Rewrite the same config file with
+     `default_shell = ["/usr/bin/bash"]`. `new` gives B.
+     `send B 'echo SHELL=$0\r'`, then `expect B SHELL=bash`. Assert `pid A`
+     is unchanged and `send A 'echo STILL-ALIVE\r'` then
+     `expect A STILL-ALIVE` succeeds. Print
+     `PASS row1 fish survives default change to bash`.
+  3. Row 2, for A then B. Use nano.
+     - Editor: `send X nano\r`, `expect X "Get Help"`.
+     - Resize: `resize X 33 100`, `send X $'\x18'`, `send X 'stty size\r'`,
+       `expect X "33 100"`.
+     - Suspend and resume: `send X nano\r`, `expect X "Get Help"`,
+       `send X $'\x1a'`, `send X 'fg\r'`, `expect X "Get Help"`,
+       `send X $'\x18'`, `send X 'echo RESUMED\r'`, `expect X RESUMED`.
+     - Interrupt: `send X 'sleep 30\r'`, sleep 0.3 seconds,
+       `send X $'\x03'`, `send X 'echo INTERRUPTED\r'`, `expect X INTERRUPTED
+       --timeout 5`.
+     Print `PASS row2 <shell>`.
+  4. Row 3, for A then B. `send X 'cd /tmp\r'`, `send X 'echo CWD=$(pwd)\r'`,
+     `expect X CWD=/tmp`. Every `send` and `expect` opens a new connection,
+     so each one is a disconnect and reattach. Then `expect X CWD=/tmp --since
+     0` proves history replay, `pid X` is unchanged, and `list` shows the
+     same pid. Print `PASS row3 <shell>`.
+  5. `shutdown`. The daemon exits 0. Print `PASS shutdown`.
+  Pass each `expect` the previous `seq=` value plus 1 so it matches only new
+  output. Any failed step prints `FAIL <step>` and the stderr of the failed
+  command, stops the daemon, and exits 1.
+  `docs/shell-compat.md` starts with a plain-language overview, then shows
+  how to run the script, its expected six PASS lines, and the manual check:
+  `build/bssh daemon`, `build/bssh new`, `build/bssh attach s1`, type
+  Ctrl-\\ to detach.
+- **RED then GREEN**: RED: `scripts/verify-shells` exits 127 because it does
+  not exist. GREEN: it prints six PASS lines and exits 0.
+- **Done-check**: `scripts/verify-shells`. Expected output is exactly:
+
+  ```text
+  PASS row1 fish survives default change to bash
+  PASS row2 fish
+  PASS row2 bash
+  PASS row3 fish
+  PASS row3 bash
+  PASS shutdown
+  ```
+
+- **Commit**: `test(shells): verify fish and bash through one interface`
+- **Report**: include the full script output.
+
+### Card `readme`
+
+- **Goal**: a visitor to the public repository understands what BSSH is, what
+  works today, and how to build and run it.
+- **Files**: create `README.md`. Forbidden: all other files.
+- **Contract**, in this order: one-paragraph overview under the title;
+  status table with the eight build-order items and their state taken from
+  this plan; requirements (Blood 0.0.22, `clang-19`, fish, bash, nano);
+  build and run commands copied from the cards; a six-line protocol example;
+  a security note that phase 1 listens on loopback only and is not yet safe
+  to expose to a network; a link to `plans/bssh.md`. No license statement.
+  The license is an open decision for the user.
+- **Done-check**: `grep -c '^## ' README.md` prints at least `6` and
+  `scripts/verify-shells` still exits 0.
+- **Commit**: `docs(readme): describe the phase 1 backend, build and checks`
+
+## Build order
+
+Phase numbers mark where each item's cards live. Phase 1 is above.
+
+- [x] Record the project scope and shell compatibility requirement.
+- [ ] Build the Blood PTY backend with persistent sessions and configurable
+      shell launch. Phase 1: cards `project-scaffold` to `readme`.
+- [ ] Verify Fish and Bash through the same interface before adding Android
+      code. Phase 1: card `shell-compat-verify`.
+- [ ] Build the Android terminal and test Gboard input on the Pixel 9. Phase 2.
+- [ ] Add Tailscale access, device pairing, PIN verification and shutdown
+      controls. Phase 3.
+- [ ] Add the sidebar, live titles and Kitty integration. Phase 4.
+- [ ] Implement Mosh-style roaming and reconnection. Test transitions between
+      networks. Phase 5.
+- [ ] Polish the interface and package the APK. Phase 6.
+
+## Verification
+
+Write each behavior test first, observe the expected failure, then implement
+the behavior and rerun the test. Record commands and results as the build
+and test harnesses become available.
+
+| Check | Expected result |
+| --- | --- |
+| Start Fish, change the default to Bash, then open another session. | The original Fish process survives. Bash starts in the new session without client changes. |
+| In both shells, run an interactive editor, resize it, suspend it, resume it and interrupt a foreground command. | Rendering, dimensions, signals and job control work in both shells. |
+| Disconnect and reattach to a running session. | The same shell process and working directory remain. |
+| Try an unpaired device, a wrong PIN and a connection outside Tailscale. | Each attempt fails before terminal access. |
+| On the Pixel, swipe a word, accept a suggestion, correct it and use a terminal shortcut. | Committed text appears once and shortcuts still work. |
+| Switch between a new shell and an existing Kitty window. | Titles match the selected terminal and input reaches only that terminal. |
+| Switch from Wi-Fi to mobile data, lock the phone and restart the app. | Reconnecting restores the running sessions without replaying input. |
+| Stop BSSH remotely, restart it locally, then stop it locally. | Each stop disconnects clients and blocks new BSSH connections. Existing SSH and Mosh access still works. |
+
+### Evidence log
+
+The orchestrator records one entry per passed card: card, commit, done-check
+command, result.
+
+- 2026-12-24: `blood --version` printed
+  `blood 0.0.22 (#22a8a91f, store vintage #97d9c993)`. A throwaway package
+  in `/tmp/opencode/bssh-smoke` ran `blood test` with exit 0 and
+  `passed=1 failed=0`. `blood pkg add pty` without a flag refused with
+  `direct dependency 'pty' requires allow_ffi: true`. No card has run yet.
+
+## Risks, edge cases and rollback
+
+- Blood is pre-alpha. The toolchain is pinned. To roll back a Blood change,
+  revert the commit that made it.
+- Every card is one commit of its own files. `git revert <sha>` undoes it.
+- Stopping the daemon hangs up every session it owns, exactly like closing a
+  terminal window. Phase 5 decides whether sessions can survive a daemon
+  restart.
+- A shell started without a controlling terminal cannot run job control.
+  Card `pty-session` proves the PTY has one, and card `shell-compat-verify`
+  proves suspend and resume in both shells.
+- On-device checks in phases 2, 3 and 5 need the Pixel 9 attached over adb
+  or present on the tailnet. Those steps are marked "ask user" in their
+  cards.
+- Kitty 0.49.2 cannot stream an existing window's output. Phase 4 mirrors
+  windows by polling `get-text --ansi`, so a mirrored window lags by one
+  poll interval. The phase 4 cards pick that interval and must measure its
+  CPU cost.
+
+## Prior art
+
+A research worker collected this on 2026-12-24. Items marked (v) were
+re-checked by the orchestrator against the source or the installed Kitty.
+
+| Area | Project | License | Borrow | Avoid or risk |
+| --- | --- | --- | --- | --- |
+| Persistent PTY daemon | [tmux](https://github.com/tmux/tmux) | ISC | One server owns the PTYs; clients attach and detach over a socket. | Control mode is a large stateful protocol; do not couple to it. |
+| Persistent PTY daemon | [abduco](https://github.com/martanne/abduco) | ISC | Small daemon that owns a PTY and a socket; create, attach, list. | No terminal emulation of its own. |
+| Persistent PTY daemon | [dtach](https://github.com/crigler/dtach) | GPL-2.0-or-later | A detach key that leaves the session running. | Ideas only, unless BSSH becomes GPL compatible. |
+| Persistent PTY daemon | [Eternal Terminal](https://github.com/MisterTea/EternalTerminal) | Apache-2.0 | Reconnect by client id; sequence headers with catch-up buffers. | Large protocol surface; not an attach-by-name daemon. |
+| Persistent PTY daemon | [ttyd](https://github.com/tsl0922/ttyd) | MIT | Input, output and resize messages with pause and resume backpressure. | Kills the child when the socket closes, so it is not persistent. |
+| Android terminal view | [Termux `terminal-view` and `terminal-emulator`](https://github.com/termux/termux-app/blob/master/LICENSE.md) | Apache-2.0 (v) | Mature Android terminal `View` and emulator. | The rest of the app is GPLv3 only (v). `TerminalSession` opens a local PTY, so the session layer must be replaced to consume daemon bytes. Not on Maven Central (v, HTTP 404), so build it from source. |
+| Android terminal view | [ConnectBot `termlib`](https://github.com/connectbot/termlib) | Apache-2.0 | Pure display component: bytes in, keys out, no transport. | Pulls in Compose and a native libvterm. Fallback if the Termux session layer resists adaptation. |
+| Android terminal view | Termius, JuiceSSH | unverified | User experience reference only. | Closed source. |
+| Mosh-style roaming | [Mosh SSP](https://mosh.org/) | GPL-3.0-or-later | Sequence numbers, input history diffs, screen resync from a known state, roaming by highest sequence seen. | Copyleft and a large protocol; BSSH takes the design, not the code. |
+| Kitty control | [Kitty 0.49 remote control](https://github.com/kovidgoyal/kitty/blob/v0.49.2/docs/remote-control.rst) | GPL-3.0-only | `kitty @ ls` for ids and titles, `send-text` and `send-key` for input, `get-text --ansi` for a colored snapshot (v). | No live output stream for an existing window (v). Needs `allow_remote_control` and a listening socket. |
+
+Findings that shape later phases:
+
+- Kitty 0.49.2 has no stream, mirror or watch command (v: `kitty @ --help`).
+  Mirroring an existing window means polling
+  `kitty @ get-text --ansi --extent screen` (v: both flags exist). Phase 4
+  picks the poll rate and may diff snapshots on the PC to reduce flicker.
+- Mosh keeps one server process per connection and is not a detach daemon.
+  BSSH already separates the daemon from the connection, so roaming needs
+  only input sequence numbers and screen resync (phase 5).
+- The Android terminal view will be Apache-2.0 code from Termux, built from
+  source. The license of the app itself stays an open decision for the user.
+- Unverified: the Eternal Terminal release that first shipped `--attach`, and
+  whether Kitty 0.49.0 matches 0.49.2 in remote control.
+
+## Progress and review notes
+
+The initial directory listing showed an empty workspace with no Git repository
+or existing files to preserve. Only this plan has been written. Implementation
+and runtime checks remain pending.
+
+Kotlin with the Termux view is the proposed Android approach. Verify Gboard
+composition early. Bash tests the shell boundary until the Blood shell exists.
+Repeat the same tests with that shell before making it the default.
+
+If a shell upgrade fails, restore Fish for new sessions. If roaming or device
+access fails, stop BSSH and use the existing SSH or Mosh connection.
+
+2026-12-24 review, before the first card:
+
+- The plan began as a scope document. It now follows the ExecPlan contract
+  and carries decision-complete cards for phase 1, because `handoff-sa`
+  only runs cards of a Git-tracked plan.
+- Phase 1 uses a loopback TCP socket because Blood's standard library
+  exposes IPv4 socket types and no Unix-domain socket type in `std.sig`.
+  A Unix socket can replace it later without changing the protocol.
+- Input frames carry `client` and `seq` from the start so phase 5 can skip
+  retransmitted input without a protocol change.
+- The repository is public by the user's choice. `.gitignore` excludes
+  `.blood/`, `build/`, logs, `.worktrees/` and `.lavish/`.

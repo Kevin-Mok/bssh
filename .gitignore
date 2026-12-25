@@ -1,0 +1,8 @@
+# Blood local state and build output
+.blood/
+build/
+
+# Local logs and review surfaces (public repository)
+*.log
+.worktrees/
+.lavish/
