@@ -137,6 +137,12 @@ Decisions:
   pushes.
 - No sudo, no system package installs, no publishing. If your card needs
   one, stop and report it.
+- This run cannot ask questions. When the card leaves a choice open, take
+  the smallest safe option and list it under Deviations in your report.
+- If the done-check cannot pass because of a harness file (`scripts/*`),
+  you may change that file only in a separate commit, and only when nothing
+  else makes the check pass. Report it under Deviations. Never change
+  `package.blood` or `plans/bssh.md` that way.
 - Your final message is the report: status (PASS or FAIL), files changed,
   commands with exit codes, RED and GREEN output, risks.
 
@@ -145,7 +151,7 @@ Decisions:
 One worker per card, in this order:
 
 - [x] `project-scaffold`
-- [ ] `shell-config`
+- [x] `shell-config`
 - [ ] `pty-session`
 - [ ] `session-registry`
 - [ ] `wire-protocol`
@@ -655,8 +661,11 @@ One worker per card, in this order:
   a security note that phase 1 listens on loopback only and is not yet safe
   to expose to a network; a link to `plans/bssh.md`. No license statement.
   The license is an open decision for the user.
-- **Done-check**: `grep -c '^## ' README.md` prints at least `6` and
-  `scripts/verify-shells` still exits 0.
+- **Done-check**: `grep -c '^## ' README.md` prints at least `6`,
+  `scripts/verify-shells` still exits 0, and a plain
+  `PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$PWD/scripts/cc" blood lint`
+  exits 0 with no findings. That lint run is the phase 1 gate: every module
+  is wired by then, so `unwired_export` must be gone.
 - **Commit**: `docs(readme): describe the phase 1 backend, build and checks`
 
 ## Build order
@@ -710,6 +719,29 @@ command, result.
   `./build/bsshd --version` printed `bsshd 0.1.0`, exit 0. The commit holds
   six files, all inside the card's scope. `package.lock` pins `pty` 0.1.0
   at `refs/tags/v0.0.22`, commit `0d07ddcf`.
+- 2026-12-24, `shell-config`, commit `5904dbf`, plus harness commit
+  `a29f080`. The worker saw RED: `FAIL config.blood: no such file`. The
+  orchestrator re-ran the done-check: `scripts/check config.blood 7` printed
+  `PASS config.blood 7 tests`, exit 0. `scripts/check main.blood 1` printed
+  `PASS main.blood 1 tests`, exit 0. Seven tests cover the seven contract
+  rules.
+
+  Ratified deviations, recorded here because the worker could not ask:
+
+  - `scripts/check` now fails lint only when a finding other than
+    `lint[unwired_export]` exists. Blood reports `unwired_export` for every
+    public function of a module that no production code reaches yet, so the
+    original check could not pass before card `daemon` wires the modules.
+    The `scripts/check` in the repository is the source of truth; its lint
+    block differs from the text in card `project-scaffold`. Card `readme`
+    closes the gap with a plain `blood lint` gate.
+  - `Config` gained `pub term: str`, read from the `term` key. `load` fails
+    with `Error`.
+  - The config file is read by a hand-written TOML subset in `config.blood`:
+    comments outside quotes, `[env]`, quoted strings with escapes, and
+    string arrays on one line. Adding the `toml` package would have edited
+    `package.blood`, which the card forbids. Any other TOML feature fails
+    with `Parse`.
 
 ## Risks, edge cases and rollback
 
