@@ -164,7 +164,7 @@ One worker per card, in this order:
 - [x] `pty-session`
 - [x] `session-registry`
 - [x] `wire-protocol`
-- [ ] `daemon`
+- [x] `daemon`
 - [ ] `cli-client`
 - [ ] `shell-compat-verify`
 - [ ] `readme`
@@ -390,14 +390,16 @@ One worker per card, in this order:
   `registry.blood` does not exist. GREEN: `PASS registry.blood 6 tests`.
   1. Two inserts return `s1` then `s2`.
   2. `has "s9"` is false.
-  3. A session running `sh -c "exit 0"` is listed with `alive = false` after
-     it exits.
+  3. A live `sh -i` session is listed with `alive = true`; only after its
+     child exits does `list` report `alive = false`.
   4. `/bin/sh` and `/bin/bash` run side by side; `list` shows both programs.
   5. `remove "s1"` returns that session, `has "s1"` is false, and `list`
      no longer shows it.
   6. `write "s1" "echo REG\r"` then `read "s1" 2000` reaches the shell and
      the history contains `REG`.
   7. `write` to an unknown id fails with `UnknownSession`.
+  8. `alive "s1"` returns `.Some(true)` while the shell runs and
+     `.Some(false)` after it exits.
 - **Done-check**: `scripts/check registry.blood 6`. Expected
   `PASS registry.blood 6 tests`, exit 0.
 - **Commit**: `feat(registry): keep sessions alive across client connections`
@@ -828,6 +830,58 @@ command, result.
   - `client` is limited to 1 to 32 bytes.
   - `session.list` output depends on `registry.Info` field order, so card
     `daemon` must not reorder or add `Info` fields.
+- 2026-12-24, `daemon`, commit `2209307`. The worker saw RED:
+  `FAIL daemon.blood: no such file`. The orchestrator re-ran
+  `scripts/check daemon.blood 5`: `PASS daemon.blood 5 tests`, exit 0, three
+  consecutive runs green. Registry (7), session (8), config (7), wire (12)
+  and main (1) still print PASS. The commit holds `main.blood` (+48/-2),
+  `daemon.blood` (new 709) and `daemon_tests.blood` (new 441).
+
+  Orchestrator live smoke against `build/bsshd` (real binary, real loopback
+  listener, real `/bin/sh`, no mocks) passed all ten steps: `--help` exits 2,
+  `--version` prints `bsshd 0.1.0`, `session.new` returns `s1` and a pid,
+  `session.list` reports `alive: true`, `session.input` applies seq 1, a
+  dropped connection leaves the shell running, a new client attaches with
+  `since: 0` and replays output containing `hi`, `session.list` on a third
+  connection still reports `alive: true`, `session.close {kill: true}`
+  produces `exited` and `ok`, and `server.shutdown` answers ok with daemon
+  exit 0.
+
+  Ratified deviations:
+
+  - The card asked for one reader per session. `session.Session` is linear
+    and fiber closures cannot hold `std.os.Libc`, so the daemon is
+    single-threaded: `std.sys.Poll` covers the listener and the clients, and
+    each tick pumps every live session with up to eight zero-timeout reads.
+    The observable contract is unchanged.
+  - Daemon tests drive a private `step()` loop on an ephemeral loopback
+    listener instead of calling `serve_on`; the wire and the PTYs are real.
+  - Registry I/O errors map to `unknown_session` (missing id),
+    `unsupported` (PTY failure) and `spawn_failed` (config load, resolve or
+    spawn).
+  - Replay drop count is derived from the first replayed chunk because the
+    registry exposes no `first_seq`. An undecodable line answers
+    `bad_request` with `id: 0`.
+  - A request sent on an attached connection interleaves with that
+    connection's events; the client uses one connection per command.
+
+  A defect in card `session-registry` surfaced here and is fixed next:
+  `registry.list` and `registry.alive` both wrote
+  `alive = status(...).is_some()`, so a running shell reported `false`. The
+  first registry test passed vacuously, and the daemon works around the bug
+  inside `session.list`. The fix relaunch adds the missing live-session
+  assertion before changing the code.
+
+  Risks:
+
+  - A SIGINT or SIGTERM that lands during Blood runtime startup is not
+    caught and leaves the shell running: five of five samples at 0.8 s were
+    caught, and the one sample at 0.4 s was not.
+  - A hard-killed daemon leaves interactive shells that ignore SIGHUP.
+  - Pump cost is up to eight `read_within(0)` calls per session per 20 ms
+    tick; measure it with many sessions before phase 5.
+  - The attach tests use 2 ms sleeps and 500 to 3000 tries, so heavy load
+    could flake them.
 - 2026-12-24, `pty-session`, card commit `b0f2873`, perf follow-up
   `7dce426`, plus the package grant `1e99817`. The worker saw RED:
   `FAIL session.blood: no such file`. The orchestrator re-ran the done-check:
