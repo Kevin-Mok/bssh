@@ -770,7 +770,7 @@ keystrokes. The Termux view cards were written after reading the pinned
 `v0.118.3` source. One worker per card, in this order:
 
 - [x] `android-scaffold`
-- [ ] `daemon-client`
+- [x] `daemon-client`
 - [ ] `termux-emulator-vendor`
 - [ ] `termux-view-vendor`
 - [ ] `terminal-activity`
@@ -860,6 +860,36 @@ Phase 2 decisions:
   theme constant, not a UI. The pins are proven only for the scaffold;
   research suggested AGP 8.13.2 with Kotlin 2.5.0 for API 36.1 support, and
   the cached pair stays until a module needs the newer one.
+- 2026-12-25, `daemon-client`, commit `3e929d2`. RED: `./gradlew --offline
+  :app:testDebugUnitTest` failed to compile with
+  `Unresolved reference 'ServerEvent'`. The first GREEN attempt then caught
+  a real encoder bug: `session.resize` lacked a comma before the next field,
+  which 14 tests reported as `ComparisonFailure`; the fix gave
+  `BUILD SUCCESSFUL` with 38 tests. The orchestrator re-ran the offline test
+  task (exit 0) and the count formula (38); the debug APK is 854 KB. The
+  commit holds `Wire.kt`, `DaemonClient.kt`, `WireTest.kt` and
+  `DaemonClientTest.kt`, with no dependency or build-file change.
+
+  Ratified deviations:
+
+  - `requestSignal` and `DaemonClient.signal` were added: `session.signal`
+    is one of the nine requests and the goal asks for every frame.
+  - Request encoders take `id: Long = 1`, which is safe while each request
+    uses its own connection.
+  - `attach` calls `onEnd(null)` after delivering `Exited`, because the
+    daemon keeps the socket open after an exit.
+  - A malformed success frame throws `IllegalStateException`; a malformed
+    ack or line reaches `onEnd` as an exception.
+
+  Risks:
+
+  - The client is not yet proven against the live daemon; card
+    `terminal-activity` does that through `adb reverse`.
+  - `close()` during an attach ends it with `IOException`, so the UI must
+    treat either end as detached.
+  - Attach closes its socket after `Exited` and never sends
+    `session.detach`; the daemon clears the attachment when the connection
+    closes.
 
 ### Card `daemon-client`
 
