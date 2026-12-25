@@ -170,7 +170,7 @@ One worker per card, in this order:
 - [x] `wire-protocol`
 - [x] `daemon`
 - [x] `cli-client`
-- [ ] `shell-compat-verify`
+- [x] `shell-compat-verify`
 - [ ] `readme`
 
 ### Card `project-scaffold`
@@ -664,9 +664,12 @@ One worker per card, in this order:
      0` proves history replay, `pid X` is unchanged, and `list` shows the
      same pid. Print `PASS row3 <shell>`.
   5. `shutdown`. The daemon exits 0. Print `PASS shutdown`.
-  Pass each `expect` the previous `seq=` value plus 1 so it matches only new
-  output. Any failed step prints `FAIL <step>` and the stderr of the failed
-  command, stops the daemon, and exits 1.
+  Pass each `expect` the last seen `seq=` unchanged: chunks at or below
+  that seq are skipped, so the next fresh chunk still matches. nano 7.2
+  draws `^G Help` with reverse-video escapes, so the step matches the bare
+  word `Help`, and suspending needs Ctrl-T then Ctrl-Z. Any failed step
+  prints `FAIL <step>` and the stderr of the failed command, stops the
+  daemon, and exits 1.
   `docs/shell-compat.md` starts with a plain-language overview, then shows
   how to run the script, its expected six PASS lines, and the manual check:
   `build/bssh daemon`, `build/bssh new`, `build/bssh attach s1`, type
@@ -942,6 +945,37 @@ command, result.
   - Networking has no automated tests; the live smoke is the evidence.
   - The attach surface now exists, so card `readme` can capture real
     screenshots.
+- 2026-12-25, `shell-compat-verify`, commit `8f022b5`. RED:
+  `bash scripts/verify-shells` exits 127 before the file exists. GREEN:
+  `scripts/verify-shells` prints exactly the six PASS lines and exits 0;
+  the worker ran it five consecutive times (about 3.6 s each) and the
+  orchestrator once more. `bash -n` and `shellcheck -s bash` exit 0. The
+  commit holds `scripts/verify-shells` (272) and `docs/shell-compat.md`
+  (82). A fake `nano` on PATH makes the failure path exit 1 with a
+  `FAIL row2-fish-editor` line and a stopped daemon.
+
+  Ratified deviations:
+
+  - `$0` cannot identify a shell here: Fish 3.7.0 has no `$0`, and this PC
+    aliases `ps` in both shells. The script asks
+    `/usr/bin/ps -o comm= -p <pid>` about the pid that `bssh pid` reports.
+  - nano 7.2 draws `^G Help` and splits it with reverse-video escapes, so
+    the step matches the bare word `Help`; suspending needs Ctrl-T then
+    Ctrl-Z.
+  - `--since` skips the chunk at that seq, so the script passes the last
+    seen seq unchanged, not `seq + 1` as the card first said. The card text
+    is corrected.
+
+  Risks:
+
+  - Both shells load the user's real rc files and keep `$HOME`, so an rc
+    that shadows `fg`, `stty` or `nano` could break a step.
+  - The port is probed and then bound, so another process could take it in
+    between.
+  - Expects cap at 10 s, 5 s for the interrupt, so a loaded machine could
+    time out.
+  - `scripts/verify-shells` is the only automated guard for signals and the
+    list pid assertion; later cards must keep it green.
 - 2026-12-24, `pty-session`, card commit `b0f2873`, perf follow-up
   `7dce426`, plus the package grant `1e99817`. The worker saw RED:
   `FAIL session.blood: no such file`. The orchestrator re-ran the done-check:
