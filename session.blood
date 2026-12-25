@@ -1,0 +1,167 @@
+namespace bssh.session
+
+/// The most output kept per session in bytes; older chunks are dropped first.
+priv const HISTORY_MAX: u64 = 4_194_304
+
+/// One read from the PTY, numbered from 1 in the order it arrived.
+pub struct Chunk { pub seq: u64, pub data: std.bytes.Bytes }
+
+/// A PTY shell plus the recent output it produced.
+///
+/// `handle` is linear, so a session ends only through `close_hup` or `close_kill`; those take
+/// the session by `move` because Blood refuses to consume a linear value out of a `mut` borrow.
+pub struct Session {
+    priv handle: pty.Pty,
+    priv spec: bssh.config.LaunchSpec,
+    priv rows: u16,
+    priv cols: u16,
+    priv chunks: Vec<Chunk>,
+    priv total: u64,
+    priv last: u64,
+}
+
+/// A session that could not start, or a PTY operation that failed.
+pub enum Error { Spawn { program: str, message: str }, Io { message: str } }
+
+/// The text of an I/O kind, owned so no view of the error escapes.
+priv fn io_message(kind: std.sys.IoKind) -> str {
+    let out = ""
+    out.push(kind.message())
+    out
+}
+
+/// Start `spec` on a fresh PTY with a controlling terminal, its size and env overlay.
+pub fn spawn(move spec: bssh.config.LaunchSpec) -> Session needs { pty.PtySys } fails { Error } {
+    let options = pty.SpawnOptions {
+        cwd: spec.cwd.clone()
+        env: pty.EnvPolicy.Overlay(spec.env.clone())
+        size: pty.WinSize.new(spec.rows, spec.cols)
+    }
+    let handle = try {
+        pty.Pty.spawn(spec.program, spec.args.view_of(), options)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Spawn { program: spec.program.clone(), message: io_message(kind) },
+    }
+    let rows = spec.rows
+    let cols = spec.cols
+    Session { handle: handle, spec: spec, rows: rows, cols: cols, chunks: [], total: 0u64, last: 0u64 }
+}
+
+/// Kill and reap a session when a caller has to abandon it on an error path.
+priv fn abort(move s: Session) needs { pty.PtySys, std.os.Libc } {
+    let _ = pty.Pty.kill_and_close(move s.handle)
+}
+
+/// The OS process id of the shell.
+pub fn pid(s: Session) -> u64 {
+    pty.ProcessId.raw(s.handle.process_id()).to_u64()
+}
+
+/// The launch values this session started with.
+pub fn spec(s: Session) -> bssh.config.LaunchSpec {
+    s.spec.clone()
+}
+
+/// The current rows and cols of the PTY, as last set by `resize` or `spawn`.
+pub fn size(s: Session) -> (u16, u16) {
+    (s.rows, s.cols)
+}
+
+/// Write `bytes` to the shell's input and return how many were written.
+pub fn write(mut s: Session, bytes: [u8]) -> u64 needs { pty.PtySys, std.os.Libc } fails { Error } {
+    try {
+        s.handle.write_all(bytes)?
+        bytes.len
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io { message: io_message(kind) },
+    }
+}
+
+/// Read at most one chunk of output within `timeout_ms` into history.
+///
+/// Returns the byte count, or 0 when nothing arrived before the timeout or the child has ended.
+pub fn read(mut s: Session, timeout_ms: u32) -> u64 needs { pty.PtySys, std.os.Libc } fails { Error } {
+    let buf = std.bytes.Bytes.new()
+    let got = try {
+        s.handle.read_within(mut buf, std.time.millis(timeout_ms.to_i64()))?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.TimedOut { 0u64 } else { fail Error.Io { message: io_message(kind) } },
+    }
+    if got == 0u64 { return 0u64 }
+    s.last += 1u64
+    s.chunks.push(Chunk { seq: s.last, data: buf })
+    s.total += got
+    trim(mut s)
+    got
+}
+
+/// Drop the oldest chunks until the kept output fits `HISTORY_MAX`.
+priv fn trim(mut s: Session) {
+    let skip: u64 = 0u64
+    while s.total > HISTORY_MAX && skip < s.chunks.len() {
+        let n = s.chunks[skip].data.len()
+        s.total -= n
+        skip += 1u64
+    }
+    if skip == 0u64 { return }
+    let kept = s.chunks.slice(skip, s.chunks.len())
+    s.chunks = kept
+}
+
+/// Apply a new size to the PTY and to what `size` reports.
+pub fn resize(mut s: Session, rows: u16, cols: u16) needs { pty.PtySys } fails { Error } {
+    try {
+        s.handle.resize(pty.WinSize.new(rows, cols))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io { message: io_message(kind) },
+    }
+    s.rows = rows
+    s.cols = cols
+}
+
+/// Deliver `sig` to the shell.
+pub fn signal(mut s: Session, sig: pty.Signal) needs { pty.PtySys } fails { Error } {
+    try {
+        s.handle.signal(sig)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io { message: io_message(kind) },
+    }
+}
+
+/// The exit status once the shell has ended, otherwise none.
+pub fn status(mut s: Session) -> Option<pty.ExitStatus> needs { pty.PtySys } {
+    s.handle.try_wait()
+}
+
+/// Hang up the shell, then close the PTY and reap it.
+///
+/// `Pty.close` closes the master and delivers `SIGHUP` to the child's session before it
+/// escalates, so a separate `SIGHUP` would only race a child that has already exited.
+pub fn close_hup(move s: Session) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    pty.Pty.close(move s.handle)
+}
+
+/// Kill the shell's session, then close the PTY and reap it.
+pub fn close_kill(move s: Session) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    pty.Pty.kill_and_close(move s.handle)
+}
+
+/// The seq of the newest kept chunk, or 0 when nothing is kept.
+pub fn last_seq(s: Session) -> u64 {
+    s.last
+}
+
+/// The seq of the oldest kept chunk, or 0 when nothing is kept.
+pub fn first_seq(s: Session) -> u64 {
+    if s.chunks.len() == 0u64 { return 0u64 }
+    s.chunks[0u64].seq
+}
+
+/// The kept chunks newer than `since`, oldest first.
+pub fn replay(s: Session, since: u64) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    for c in s.chunks {
+        if c.seq > since { out.push(c.clone()) }
+    }
+    out
+}
